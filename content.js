@@ -16,8 +16,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   let isRecording = false;
   let isAssertionMode = false;
 
-  // Per-element input debounce timers (Map<Element, timeoutId>)
-  const inputDebounceMap = new Map();
+  // Per-element input debounce timers. WeakMap so removed DOM nodes are not retained.
+  const inputDebounceMap = new WeakMap();
   const DEBOUNCE_MS = 400;
 
   // Drag source element
@@ -28,15 +28,20 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   let hoverTimer = null;
   let hoverObserver = null;
 
-  // Scroll observer
-  let scrollObserver = null;
-  let scrollObserverTimer = null;
-
   // Floating Alt+click picker
   let pickerDiv = null;
 
-  // Masking regex for sensitive input values (passwords, credit cards, etc.)
-  const SENSITIVE_PATTERN = /password|credit.?card|card.?number|cvv|ssn|social.?security/i;
+  // Traffic-light overlay (own element — never mutates the page's DOM)
+  let overlayDiv = null;
+
+  const OVERLAY_ID = '__e2e_recorder_overlay__';
+  const PICKER_ID = '__e2e_recorder_picker__';
+
+  // Masking pattern for sensitive input values.
+  // Must stay in sync with the privacy policy and store listings, which
+  // document coverage of password/passwd/secret/token/api_key/cvv and card data.
+  const SENSITIVE_PATTERN = /password|passwd|secret|token|api[_-]?key|credit.?card|card.?number|cvv|ssn|social.?security/i;
+  const MASKED_VALUE = 'ENV_SECRET_PARAM';
   const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const PHONE_PATTERN = /^\+?[\d\s\-().]{7,}$/;
 
@@ -68,7 +73,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (!newState) return;
       isRecording = newState.isRecording;
       isAssertionMode = newState.isAssertionMode;
-      updateTrafficLightMode();
+      if (!isRecording) hideOverlay();
     });
 
     // Listen for direct messages from background (e.g. selector validation relay)
@@ -86,8 +91,60 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     });
 
     attachListeners();
-    attachShadowDOMListeners(document.body || document.documentElement);
     sendInitialNavigate();
+  }
+
+  // ─── Element resolution (used by replay) ─────────────────────────────────────
+
+  /**
+   * Resolve a recorded selector to a live element.
+   * Supports shadow-piercing ">>>" chains and Playwright's ":has-text()"
+   * pseudo-class, neither of which document.querySelector understands.
+   * @param {string} selector
+   * @returns {Element|null}
+   */
+  function findElementBySelector(selector) {
+    if (!selector) return null;
+
+    // Shadow DOM chain: "host >>> inner [>>> deeper…]"
+    if (selector.includes(' >>> ')) {
+      const parts = selector.split(' >>> ');
+      let context = document;
+      let el = null;
+      for (const part of parts) {
+        try {
+          el = context.querySelector(part);
+        } catch {
+          return null;
+        }
+        if (!el) return null;
+        context = el.shadowRoot || el;
+      }
+      return el;
+    }
+
+    // Playwright text pseudo-class: "tag:has-text(\"txt\")"
+    if (selector.includes(':has-text(')) {
+      const m = selector.match(/^(.*?):has-text\("([^"]+)"\)$/);
+      if (m) {
+        const base = m[1] || '*';
+        const needle = m[2].toLowerCase();
+        try {
+          const els = SelectorEngine.scopedQuerySelectorAll(base, document);
+          return els.find(el => (el.innerText || '').toLowerCase().includes(needle)) || null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+
+    try {
+      const matches = SelectorEngine.scopedQuerySelectorAll(selector, document);
+      return matches[0] || null;
+    } catch {
+      return null;
+    }
   }
 
   // ─── Step executor (used by replay) ─────────────────────────────────────────
@@ -98,21 +155,26 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // Events without a DOM target
     if (type === 'navigate' || type === 'closeContext') return { ok: true, skipped: true };
 
+    if (type === 'wait') {
+      await new Promise(r => setTimeout(r, event.duration || 1000));
+      return { ok: true };
+    }
+
     if (type === 'scroll') {
       // Best-effort: scroll the recorded container or window
       if (selector) {
-        const el = document.querySelector(selector);
-        if (el) el.scrollTop += (event.scrollY || 200);
-        else window.scrollBy(0, event.scrollY || 200);
+        const el = findElementBySelector(selector);
+        if (el) el.scrollTop += (event.scrollY || event.deltaY || 200);
+        else window.scrollBy(0, event.scrollY || event.deltaY || 200);
       } else {
-        window.scrollBy(0, event.scrollY || 200);
+        window.scrollBy(0, event.scrollY || event.deltaY || 200);
       }
       return { ok: true };
     }
 
     if (!selector) return { ok: true, skipped: true };
 
-    const el = document.querySelector(selector);
+    const el = findElementBySelector(selector);
     if (!el) return { ok: false, error: `Selector not found: ${selector}` };
 
     switch (type) {
@@ -124,10 +186,17 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       case 'fill':
       case 'input': {
         el.focus();
-        // Trigger React/Angular/Vue controlled input update
-        const nativeInputSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-        if (nativeInputSetter && nativeInputSetter.set) {
-          nativeInputSetter.set.call(el, value || '');
+        if (el.isContentEditable) {
+          el.innerText = value || '';
+          el.dispatchEvent(new InputEvent('input', { bubbles: true }));
+          break;
+        }
+        // Use the element's own prototype so this works for both
+        // HTMLInputElement and HTMLTextAreaElement (React/Angular/Vue controlled inputs)
+        const proto = el.constructor && el.constructor.prototype;
+        const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+        if (desc && desc.set) {
+          desc.set.call(el, value || '');
         } else {
           el.value = value || '';
         }
@@ -154,17 +223,13 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         break;
 
       case 'dragAndDrop': {
-        const target = event.targetSelector ? document.querySelector(event.targetSelector) : null;
+        const target = event.targetSelector ? findElementBySelector(event.targetSelector) : null;
         if (!target) return { ok: false, error: `Drop target not found: ${event.targetSelector}` };
         el.dispatchEvent(new DragEvent('dragstart', { bubbles: true }));
         target.dispatchEvent(new DragEvent('drop',  { bubbles: true }));
         el.dispatchEvent(new DragEvent('dragend',   { bubbles: true }));
         break;
       }
-
-      case 'wait':
-        await new Promise(r => setTimeout(r, event.duration || 1000));
-        break;
 
       default:
         return { ok: true, skipped: true };
@@ -176,10 +241,11 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   // ─── Initial navigate event ──────────────────────────────────────────────────
 
   function sendInitialNavigate() {
-    // Only send from the top frame
+    // Only send from the top frame.
+    // SPA route changes (pushState/replaceState/popstate/hashchange) are recorded
+    // by the background via browser.webNavigation — not here.
     if (window !== window.top) return;
 
-    // We send it; background checks if recording before persisting
     sendEvent({
       type: 'navigate',
       url: window.location.href,
@@ -190,10 +256,6 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
   // ─── Event sender ────────────────────────────────────────────────────────────
 
-  /**
-   * Send a recorded event to the background service worker.
-   * @param {object} event
-   */
   function sendEvent(event) {
     browser.runtime.sendMessage({
       type: 'RECORD_EVENT',
@@ -205,10 +267,6 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     }).catch(() => {/* Extension may be reloading */});
   }
 
-  /**
-   * Send a suggested assertion to the background.
-   * @param {object} assertion
-   */
   function sendAssertion(assertion) {
     browser.runtime.sendMessage({
       type: 'ADD_ASSERTION',
@@ -230,21 +288,86 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   function getBestWithCandidates(element) {
     const best = SelectorEngine.getBestSelector(element);
     const candidates = SelectorEngine.getCandidates(element);
-    // Merge best into candidates list if not already there, keeping it first
     const allCandidates = candidates.some(c => c.selector === best.selector)
       ? candidates
       : [{ selector: best.selector, score: best.score, unique: true }, ...candidates];
     return { ...best, selectorCandidates: allCandidates.slice(0, 6) };
   }
 
+  /**
+   * Resolve the real interaction target, piercing shadow DOM boundaries.
+   * Composed events retarget e.target to the shadow host at the document
+   * level; composedPath()[0] gives the actual element inside the shadow tree.
+   * A single document-level listener with this resolution replaces the old
+   * per-shadow-root listeners (which caused every shadow click to be
+   * recorded twice: once retargeted, once from the inner listener).
+   * @param {Event} e
+   * @returns {Element|null}
+   */
+  function resolveTarget(e) {
+    const path = e.composedPath ? e.composedPath() : null;
+    const target = (path && path.length > 0) ? path[0] : e.target;
+    return (target && target.nodeType === Node.ELEMENT_NODE) ? target : null;
+  }
+
+  function isOwnUINode(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    return el.id === OVERLAY_ID || el.id === PICKER_ID ||
+      !!(el.closest && (el.closest(`#${PICKER_ID}`) || el.closest(`#${OVERLAY_ID}`)));
+  }
+
+  /**
+   * Mask sensitive values before they leave the page.
+   * Returns { value, masked } — the real value is never stored when masked.
+   */
   function maskSensitiveValue(element, value) {
     const type = (element.getAttribute('type') || '').toLowerCase();
     const name = (element.getAttribute('name') || '').toLowerCase();
+    const id = (element.id || '').toLowerCase();
     const label = (element.getAttribute('aria-label') || '').toLowerCase();
-    if (type === 'password' || SENSITIVE_PATTERN.test(name) || SENSITIVE_PATTERN.test(label)) {
-      return '***MASKED***';
+    if (type === 'password' ||
+        SENSITIVE_PATTERN.test(name) ||
+        SENSITIVE_PATTERN.test(id) ||
+        SENSITIVE_PATTERN.test(label)) {
+      return { value: MASKED_VALUE, masked: true };
     }
-    return value;
+    return { value, masked: false };
+  }
+
+  // ─── Traffic-light overlay (own element, zero page mutations) ────────────────
+
+  function ensureOverlay() {
+    if (overlayDiv && overlayDiv.isConnected) return overlayDiv;
+    overlayDiv = document.createElement('div');
+    overlayDiv.id = OVERLAY_ID;
+    Object.assign(overlayDiv.style, {
+      position: 'fixed',
+      zIndex: '999998',
+      pointerEvents: 'none',
+      border: '2px solid transparent',
+      borderRadius: '3px',
+      display: 'none',
+      top: '0',
+      left: '0',
+      boxSizing: 'border-box'
+    });
+    (document.body || document.documentElement).appendChild(overlayDiv);
+    return overlayDiv;
+  }
+
+  function showOverlayFor(element, color) {
+    const overlay = ensureOverlay();
+    const rect = element.getBoundingClientRect();
+    overlay.style.borderColor = color;
+    overlay.style.top = `${rect.top - 2}px`;
+    overlay.style.left = `${rect.left - 2}px`;
+    overlay.style.width = `${rect.width + 4}px`;
+    overlay.style.height = `${rect.height + 4}px`;
+    overlay.style.display = 'block';
+  }
+
+  function hideOverlay() {
+    if (overlayDiv) overlayDiv.style.display = 'none';
   }
 
   // ─── Alt+click picker ────────────────────────────────────────────────────────
@@ -255,7 +378,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     if (!candidates.length) return;
 
     pickerDiv = document.createElement('div');
-    pickerDiv.id = '__e2e_recorder_picker__';
+    pickerDiv.id = PICKER_ID;
     Object.assign(pickerDiv.style, {
       position: 'fixed',
       top: `${y}px`,
@@ -280,7 +403,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     for (const candidate of candidates) {
       const btn = document.createElement('div');
-      btn.textContent = `${candidate.unique ? '✓' : '~'} [${candidate.score}] ${candidate.selector}`;
+      const uniqueMark = candidate.unique === true ? '✓' : candidate.unique === false ? '~' : '?';
+      btn.textContent = `${uniqueMark} [${candidate.score}] ${candidate.selector}`;
       Object.assign(btn.style, {
         padding: '4px 8px',
         marginBottom: '4px',
@@ -331,10 +455,12 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
   function attachListeners() {
     // ── Click ──────────────────────────────────────────────────────────────────
+    // Single document listener; composedPath() pierces shadow DOM so no
+    // per-shadow-root listeners are needed (and no duplicate events).
     document.addEventListener('click', (e) => {
       if (!isRecording) return;
-      const target = e.target;
-      if (target.id === '__e2e_recorder_picker__' || target.closest('#__e2e_recorder_picker__')) return;
+      const target = resolveTarget(e);
+      if (!target || isOwnUINode(target)) return;
 
       if (e.altKey) {
         e.preventDefault();
@@ -346,7 +472,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (isAssertionMode) {
         e.preventDefault();
         e.stopPropagation();
-        const { selector, frameChain } = getBest(target);
+        const { selector } = getBest(target);
         sendAssertion({
           type: 'elementVisible',
           afterEventId: null, // Linked to the last event in background
@@ -374,8 +500,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       // Ignore Alt+key used for picker
       if (e.altKey && !e.ctrlKey && !e.metaKey) return;
 
-      const target = e.target;
-      const { selector, frameChain } = (target && target.tagName) ? getBest(target) : { selector: null, frameChain: [] };
+      const target = resolveTarget(e);
+      const { selector, frameChain } = target ? getBest(target) : { selector: null, frameChain: [] };
 
       sendEvent({
         type: 'keypress',
@@ -392,18 +518,21 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // ── Input / change with debounce ───────────────────────────────────────────
     document.addEventListener('input', (e) => {
       if (!isRecording) return;
-      const target = e.target;
-      if (!target || !target.tagName) return;
+      const target = resolveTarget(e);
+      if (!target) return;
       const tag = target.tagName.toLowerCase();
       if (tag === 'select') return; // handled separately
+
+      const isEditable = target.isContentEditable;
+      if (!isEditable && tag !== 'input' && tag !== 'textarea') return;
 
       if (inputDebounceMap.has(target)) clearTimeout(inputDebounceMap.get(target));
       const timer = setTimeout(() => {
         inputDebounceMap.delete(target);
         const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-        const rawValue = target.value || '';
-        const value = maskSensitiveValue(target, rawValue);
-        sendEvent({ type: 'fill', selector, frameChain, value, selectorCandidates });
+        const rawValue = isEditable ? (target.innerText || '') : (target.value || '');
+        const { value, masked } = maskSensitiveValue(target, rawValue);
+        sendEvent({ type: 'fill', selector, frameChain, value, masked, selectorCandidates });
       }, DEBOUNCE_MS);
       inputDebounceMap.set(target, timer);
     }, { capture: true });
@@ -411,7 +540,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // ── Native select change ───────────────────────────────────────────────────
     document.addEventListener('change', (e) => {
       if (!isRecording) return;
-      const target = e.target;
+      const target = resolveTarget(e);
       if (!target || target.tagName.toLowerCase() !== 'select') return;
       const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
       sendEvent({ type: 'selectOption', selector, frameChain, value: target.value, selectorCandidates });
@@ -420,7 +549,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // ── File input change ──────────────────────────────────────────────────────
     document.addEventListener('change', (e) => {
       if (!isRecording) return;
-      const target = e.target;
+      const target = resolveTarget(e);
       if (!target || target.tagName.toLowerCase() !== 'input') return;
       if ((target.getAttribute('type') || '').toLowerCase() !== 'file') return;
       const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
@@ -430,14 +559,17 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // ── Drag and Drop ──────────────────────────────────────────────────────────
     document.addEventListener('dragstart', (e) => {
       if (!isRecording) return;
-      dragSourceElement = e.target;
-      const { selector } = getBest(e.target);
+      const target = resolveTarget(e);
+      if (!target) return;
+      dragSourceElement = target;
+      const { selector } = getBest(target);
       dragSourceSelector = selector;
     }, { capture: true });
 
     document.addEventListener('drop', (e) => {
       if (!isRecording || !dragSourceSelector) return;
-      const target = e.target;
+      const target = resolveTarget(e);
+      if (!target) return;
       const { selector: targetSelector, frameChain } = getBest(target);
       sendEvent({
         type: 'dragAndDrop',
@@ -450,19 +582,32 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     }, { capture: true });
 
     // ── Deliberate hover ───────────────────────────────────────────────────────
+    // Records a hover only if the page's DOM reacts within the dwell window.
+    // Mutations caused by our own overlay/picker are filtered out — otherwise
+    // the traffic-light overlay itself would flag every hover as "reactive".
     document.addEventListener('mouseover', (e) => {
       if (!isRecording) return;
-      const target = e.target;
-      if (!target || !target.tagName) return;
-      // Ignore our own picker
-      if (target.id === '__e2e_recorder_picker__' || target.closest?.('#__e2e_recorder_picker__')) return;
+      const target = resolveTarget(e);
+      if (!target || isOwnUINode(target)) return;
 
       if (hoverTimer) clearTimeout(hoverTimer);
       if (hoverObserver) hoverObserver.disconnect();
 
       let mutated = false;
 
-      hoverObserver = new MutationObserver(() => { mutated = true; });
+      hoverObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          const mt = m.target;
+          if (isOwnUINode(mt)) continue;
+          if (m.type === 'childList') {
+            const meaningfulAdd = [...m.addedNodes].some(n => !isOwnUINode(n));
+            const meaningfulRemove = [...m.removedNodes].some(n => !isOwnUINode(n));
+            if (!meaningfulAdd && !meaningfulRemove) continue;
+          }
+          mutated = true;
+          return;
+        }
+      });
       hoverObserver.observe(document.body || document.documentElement, {
         childList: true,
         subtree: true,
@@ -483,9 +628,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (hoverObserver) { hoverObserver.disconnect(); hoverObserver = null; }
     }, { capture: false });
 
-    // ── Traffic Light (coloured outline on mousemove) ──────────────────────────
+    // ── Traffic Light (overlay element on mousemove) ───────────────────────────
     let lastMoveTime = 0;
-    let currentOutlined = null;
 
     document.addEventListener('mousemove', (e) => {
       const now = Date.now();
@@ -493,174 +637,107 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       lastMoveTime = now;
 
       if (!isRecording) {
-        if (currentOutlined) { currentOutlined.style.outline = ''; currentOutlined = null; }
+        hideOverlay();
         return;
       }
 
-      const target = e.target;
-      if (!target || !target.tagName) return;
-      if (target.id === '__e2e_recorder_picker__' || target.closest?.('#__e2e_recorder_picker__')) return;
+      const target = resolveTarget(e);
+      if (!target || isOwnUINode(target)) return;
 
-      if (currentOutlined && currentOutlined !== target) {
-        currentOutlined.style.outline = '';
-        currentOutlined.style.outlineOffset = '';
-      }
-
-      const { score } = SelectorEngine.getScore(
-        SelectorEngine.getBestSelector(target).selector
-      );
+      // getBestSelector already returns the top candidate's score —
+      // no need to re-derive it heuristically from the selector string.
+      const { score } = SelectorEngine.getBestSelector(target);
 
       let color;
       if (score >= 70) color = '#22c55e'; // Green — stable
       else if (score >= 40) color = '#f59e0b'; // Amber — acceptable
       else color = '#ef4444'; // Red — unstable
 
-      target.style.outline = `2px solid ${color}`;
-      target.style.outlineOffset = '2px';
-      currentOutlined = target;
+      showOverlayFor(target, color);
     }, { capture: false, passive: true });
 
-    document.addEventListener('mouseleave', () => {
-      if (currentOutlined) {
-        currentOutlined.style.outline = '';
-        currentOutlined.style.outlineOffset = '';
-        currentOutlined = null;
-      }
-    }, { capture: false });
+    document.addEventListener('mouseleave', hideOverlay, { capture: false });
 
     // ── Scroll with content-load detection ────────────────────────────────────
-    attachScrollListener(window, null);
+    // A single capturing listener on document sees scroll events from every
+    // scrollable container (they don't bubble, but capture phase reaches them),
+    // including containers created after page load. Replaces the old one-shot
+    // scan at document_start, which ran on an empty DOM and never found anything.
+    attachScrollCapture();
 
-    // Also attach to visible scrollable containers
-    const allEls = document.querySelectorAll('*');
-    for (const el of allEls) {
-      const style = window.getComputedStyle(el);
-      const overflow = style.overflow + style.overflowX + style.overflowY;
-      if (overflow.includes('scroll') || overflow.includes('auto')) {
-        attachScrollListener(el, el);
-      }
-    }
-
-    // ── popstate / hashchange navigation ──────────────────────────────────────
-    window.addEventListener('popstate', () => {
-      if (!isRecording) return;
-      sendEvent({ type: 'navigate', url: window.location.href, frameChain: [] });
-    });
-
-    window.addEventListener('hashchange', () => {
-      if (!isRecording) return;
-      sendEvent({ type: 'navigate', url: window.location.href, frameChain: [] });
-    });
+    // Note: SPA navigation (pushState/replaceState/popstate/hashchange) is
+    // recorded by the background via browser.webNavigation listeners.
   }
 
   /**
-   * Attach a scroll listener to a target element or window.
-   * Only emits if new DOM content appears within 300ms of scroll,
-   * or if the target is a non-window scrollable element.
-   * @param {EventTarget} target
-   * @param {Element|null} scrollableElement
+   * Single delegated scroll listener for window and all scrollable containers.
    */
-  function attachScrollListener(target, scrollableElement) {
+  function attachScrollCapture() {
+    const lastScrollPos = new WeakMap(); // Element → {x, y}
+    let windowLast = { x: window.scrollX, y: window.scrollY };
     let scrollTimer = null;
-    let scrollObserver = null;
+    let scrollMutationObserver = null;
     let newContentDetected = false;
-    let lastScrollY = scrollableElement ? scrollableElement.scrollTop : window.scrollY;
-    let lastScrollX = scrollableElement ? scrollableElement.scrollLeft : window.scrollX;
+    let pendingScrollable = null; // Element | null (null = window)
+    let pendingDelta = { x: 0, y: 0 };
 
-    target.addEventListener('scroll', (e) => {
+    document.addEventListener('scroll', (e) => {
       if (!isRecording) return;
 
-      const currentY = scrollableElement ? scrollableElement.scrollTop : window.scrollY;
-      const currentX = scrollableElement ? scrollableElement.scrollLeft : window.scrollX;
-      const deltaY = currentY - lastScrollY;
-      const deltaX = currentX - lastScrollX;
-      lastScrollY = currentY;
-      lastScrollX = currentX;
+      const isWindowScroll = e.target === document || e.target === document.documentElement;
+      const scrollable = isWindowScroll ? null : e.target;
+      if (scrollable && (!scrollable.nodeType || scrollable.nodeType !== Node.ELEMENT_NODE)) return;
+      if (scrollable && isOwnUINode(scrollable)) return;
+
+      let deltaX, deltaY;
+      if (scrollable) {
+        const prev = lastScrollPos.get(scrollable) || { x: scrollable.scrollLeft, y: scrollable.scrollTop };
+        deltaX = scrollable.scrollLeft - prev.x;
+        deltaY = scrollable.scrollTop - prev.y;
+        lastScrollPos.set(scrollable, { x: scrollable.scrollLeft, y: scrollable.scrollTop });
+      } else {
+        deltaX = window.scrollX - windowLast.x;
+        deltaY = window.scrollY - windowLast.y;
+        windowLast = { x: window.scrollX, y: window.scrollY };
+      }
+
+      pendingScrollable = scrollable;
+      pendingDelta = { x: pendingDelta.x + deltaX, y: pendingDelta.y + deltaY };
 
       if (scrollTimer) clearTimeout(scrollTimer);
-      if (scrollObserver) scrollObserver.disconnect();
+      if (scrollMutationObserver) scrollMutationObserver.disconnect();
       newContentDetected = false;
 
-      scrollObserver = new MutationObserver((mutations) => {
+      scrollMutationObserver = new MutationObserver((mutations) => {
         for (const m of mutations) {
-          if (m.addedNodes.length > 0) { newContentDetected = true; }
+          if (m.addedNodes.length > 0 && [...m.addedNodes].some(n => !isOwnUINode(n))) {
+            newContentDetected = true;
+            return;
+          }
         }
       });
-      scrollObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
+      scrollMutationObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
 
       scrollTimer = setTimeout(() => {
-        if (scrollObserver) { scrollObserver.disconnect(); scrollObserver = null; }
+        if (scrollMutationObserver) { scrollMutationObserver.disconnect(); scrollMutationObserver = null; }
 
-        // Emit if: a non-window scrollable or new content loaded
-        const isNonWindowScroll = !!scrollableElement;
-        if (isNonWindowScroll || newContentDetected) {
-          const { selector, frameChain } = scrollableElement
-            ? getBest(scrollableElement)
+        // Emit if: a non-window scrollable container, or new content loaded (infinite scroll)
+        if (pendingScrollable || newContentDetected) {
+          const { selector, frameChain } = pendingScrollable
+            ? getBest(pendingScrollable)
             : { selector: null, frameChain: [] };
           sendEvent({
             type: 'scroll',
             scrollableSelector: selector,
             frameChain,
-            deltaX: Math.round(deltaX),
-            deltaY: Math.round(deltaY)
+            deltaX: Math.round(pendingDelta.x),
+            deltaY: Math.round(pendingDelta.y)
           });
         }
+        pendingDelta = { x: 0, y: 0 };
+        pendingScrollable = null;
       }, 300);
-    }, { passive: true });
-  }
-
-  /**
-   * Attach traffic-light and listeners to elements inside shadow roots.
-   * @param {Element} root
-   */
-  function attachShadowDOMListeners(root) {
-    if (!root) return;
-    const shadowHosts = root.querySelectorAll ? root.querySelectorAll('*') : [];
-    for (const el of shadowHosts) {
-      if (el.shadowRoot) {
-        attachShadowClickListener(el.shadowRoot);
-        attachShadowDOMListeners(el.shadowRoot);
-      }
-    }
-
-    // Observe future shadow roots
-    const observer = new MutationObserver((mutations) => {
-      for (const mutation of mutations) {
-        for (const node of mutation.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          if (node.shadowRoot) {
-            attachShadowClickListener(node.shadowRoot);
-            attachShadowDOMListeners(node.shadowRoot);
-          }
-        }
-      }
-    });
-    observer.observe(root, { childList: true, subtree: true });
-  }
-
-  /**
-   * Attach click listener inside a shadow root.
-   * @param {ShadowRoot} shadowRoot
-   */
-  function attachShadowClickListener(shadowRoot) {
-    shadowRoot.addEventListener('click', (e) => {
-      if (!isRecording) return;
-      if (isAssertionMode) {
-        e.preventDefault();
-        const { selector, frameChain } = getBest(e.target);
-        sendAssertion({ type: 'elementVisible', afterEventId: null, selector });
-        return;
-      }
-      const { selector, frameChain } = getBest(e.target);
-      sendEvent({ type: 'click', selector, frameChain });
-    }, { capture: true });
-  }
-
-  /**
-   * Update traffic-light behaviour when recording state changes.
-   */
-  function updateTrafficLightMode() {
-    // Handled inline by isRecording check in mousemove listener
+    }, { capture: true, passive: true });
   }
 
   // ─── Start ───────────────────────────────────────────────────────────────────

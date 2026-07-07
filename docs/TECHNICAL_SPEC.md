@@ -91,7 +91,7 @@ E2ERecorder/
   "manifest_version": 3,
   "name": "E2E Recorder v2",
   "version": "2.0.0",
-  "permissions": ["storage", "activeTab", "scripting", "downloads", "tabs"],
+  "permissions": ["storage", "activeTab", "scripting", "downloads", "tabs", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "scripts": ["modules/state-store.js", "background.js"]
@@ -151,6 +151,7 @@ if (typeof StateStore === 'undefined') {
 | `scripting` | Injecting the content script programmatically for the replay feature |
 | `downloads` | Saving generated test files to disk via `browser.downloads.download()` |
 | `tabs` | Listening to `tabs.onCreated` / `tabs.onRemoved` for multi-tab session tracking |
+| `webNavigation` | Listening to `onHistoryStateUpdated` / `onReferenceFragmentUpdated` to record SPA route changes (History API + hash) invisible to content scripts |
 | `<all_urls>` (host) | Content script injection into any domain the developer wants to test |
 
 ---
@@ -470,7 +471,8 @@ document.addEventListener('input', (e) => {
   debounceTimers.set(el, setTimeout(() => {
     const raw = el.value;
     const isSensitive = el.type === 'password' ||
-      /(password|passwd|cvv|secret|token|api[_-]?key)/i.test(el.id + el.name);
+      /password|passwd|secret|token|api[_-]?key|credit.?card|card.?number|cvv|ssn|social.?security/i
+        .test(el.id + el.name + (el.getAttribute('aria-label') || ''));
     sendEvent({
       type: 'fill',
       selector: SelectorEngine.getBestSelector(el).selector,
@@ -1322,7 +1324,7 @@ Because Chrome can terminate the service worker at any time, no state is stored 
 
 ### 18.2 Sensitive Data Masking
 
-Password fields and inputs matching `/(password|passwd|cvv|secret|token|api[_-]?key)/i` have their value replaced with `ENV_SECRET_PARAM` before the event is sent to the background. The actual value is never written to `storage.local`.
+Password fields (`type="password"`) and inputs whose `name`, `id`, or `aria-label` matches `/password|passwd|secret|token|api[_-]?key|credit.?card|card.?number|cvv|ssn|social.?security/i` have their value replaced with `ENV_SECRET_PARAM` (and the event flagged `masked: true`) before the event is sent to the background. The actual value is never written to `storage.local`.
 
 ### 18.3 Content Security Policy
 

@@ -7,6 +7,125 @@ const SelectorEngine = (() => {
   // Regex for unstable id/class name patterns (numeric hashes, CSS-in-JS, framework prefixes)
   const UNSTABLE_PATTERN = /(\d{3,}|css-|Mui|chakra-|ng-|star-)/i;
 
+  // Testing-specific data-* attributes accepted at max score (order matters — first match wins display)
+  const TEST_DATA_ATTRS = [
+    'data-testid', 'data-cy', 'data-qa', 'data-test', 'data-automation', 'data-e2e'
+  ];
+
+  // Map from HTML tag to its implicit ARIA role (subset most relevant for testing)
+  const IMPLICIT_ROLE_MAP = {
+    button:   'button',
+    summary:  'button',
+    textarea: 'textbox',
+    select:   'combobox',
+    option:   'option',
+    h1: 'heading', h2: 'heading', h3: 'heading',
+    h4: 'heading', h5: 'heading', h6: 'heading',
+    nav:     'navigation',
+    main:    'main',
+    aside:   'complementary',
+    footer:  'contentinfo',
+    header:  'banner',
+    form:    'form',
+    dialog:  'dialog',
+    table:   'table',
+    tr:      'row',
+    td:      'cell',
+    th:      'columnheader',
+    ul:      'list',
+    ol:      'list',
+    li:      'listitem',
+    article: 'article',
+    section: 'region',
+    meter:   'meter',
+    progress:'progressbar',
+  };
+
+  /**
+   * Return the implicit ARIA role for an element, or null if none applies.
+   * @param {Element} el
+   * @returns {string|null}
+   */
+  function getImplicitRole(el) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'a') return el.hasAttribute('href') ? 'link' : null;
+    if (tag === 'img') return el.hasAttribute('alt') ? 'img' : 'presentation';
+    if (tag === 'input') {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      const inputRoles = {
+        text: 'textbox', search: 'searchbox', email: 'textbox', tel: 'textbox',
+        url: 'textbox', password: 'textbox', number: 'spinbutton',
+        checkbox: 'checkbox', radio: 'radio', range: 'slider',
+        submit: 'button', reset: 'button', button: 'button',
+      };
+      return inputRoles[type] || null;
+    }
+    return IMPLICIT_ROLE_MAP[tag] || null;
+  }
+
+  /**
+   * Find the text of the <label> element associated with a form control.
+   * Supports both for/id association and wrapping label.
+   * @param {Element} el
+   * @returns {string|null}
+   */
+  function getAssociatedLabelText(el) {
+    if (el.id) {
+      try {
+        const label = document.querySelector(`label[for="${el.id}"]`);
+        if (label) {
+          const clone = label.cloneNode(true);
+          clone.querySelectorAll('input,select,textarea,button').forEach(n => n.remove());
+          const text = clone.innerText.trim();
+          if (text) return text;
+        }
+      } catch { /* ignore */ }
+    }
+    const parentLabel = el.closest('label');
+    if (parentLabel) {
+      const clone = parentLabel.cloneNode(true);
+      clone.querySelectorAll('input,select,textarea,button').forEach(n => n.remove());
+      const text = clone.innerText.trim();
+      if (text) return text;
+    }
+    return null;
+  }
+
+  // Cached list of shadow roots for document-level queries.
+  // buildBestSelectorForRoot runs many queries in a loop; scanning the full
+  // tree for shadow hosts on every query is O(candidates × N). The cache
+  // amortizes that scan; 2s TTL keeps it fresh enough for interactive use.
+  let shadowRootCache = null;
+  let shadowRootCacheTime = 0;
+  const SHADOW_CACHE_TTL_MS = 2000;
+
+  function collectShadowRoots(node, acc) {
+    const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
+    for (const el of all) {
+      if (el.shadowRoot) {
+        acc.push(el.shadowRoot);
+        collectShadowRoots(el.shadowRoot, acc);
+      }
+    }
+  }
+
+  function getShadowRoots(root) {
+    if (root === document) {
+      const now = Date.now();
+      if (shadowRootCache && now - shadowRootCacheTime < SHADOW_CACHE_TTL_MS) {
+        return shadowRootCache;
+      }
+      const acc = [];
+      collectShadowRoots(document, acc);
+      shadowRootCache = acc;
+      shadowRootCacheTime = now;
+      return acc;
+    }
+    const acc = [];
+    collectShadowRoots(root, acc);
+    return acc;
+  }
+
   /**
    * Query selector that pierces shadowRoot boundaries.
    * @param {string} selector
@@ -15,24 +134,18 @@ const SelectorEngine = (() => {
    */
   function scopedQuerySelectorAll(selector, root = document) {
     const results = [];
-
-    function search(node, sel) {
+    try {
+      results.push(...root.querySelectorAll(selector));
+    } catch (e) {
+      // Invalid selector — skip
+    }
+    for (const shadowRoot of getShadowRoots(root)) {
       try {
-        const found = node.querySelectorAll(sel);
-        results.push(...found);
+        results.push(...shadowRoot.querySelectorAll(selector));
       } catch (e) {
         // Invalid selector for this subtree — skip
       }
-      // Recurse into shadow roots
-      const all = node.querySelectorAll ? node.querySelectorAll('*') : [];
-      for (const el of all) {
-        if (el.shadowRoot) {
-          search(el.shadowRoot, sel);
-        }
-      }
     }
-
-    search(root, selector);
     return results;
   }
 
@@ -77,7 +190,29 @@ const SelectorEngine = (() => {
 
   /**
    * Build candidate selectors from element attributes, sorted by score.
-   * Returns array of {selector, score} objects.
+   *
+   * Priority table:
+   *   data-testid / data-cy / data-qa / data-test / data-automation / data-e2e  → 100
+   *   data-id (stable)                                                           →  90
+   *   role + aria-label (explicit role or implicit tag role)                     →  95
+   *   static id                                                                  →  85
+   *   aria-label                                                                 →  75
+   *   aria-labelledby                                                            →  73
+   *   explicit role (standalone)                                                 →  72
+   *   name attribute                                                             →  70
+   *   aria-describedby                                                           →  68
+   *   aria-controls                                                              →  68
+   *   associated <label> text                                                    →  68
+   *   placeholder                                                                →  65
+   *   aria-owns                                                                  →  65
+   *   tag + has-text (role-based text match, Playwright only)                   →  60
+   *   first CSS class                                                            →  30
+   *   tag name only                                                              →  10
+   *   nth-child positional                                                       →   5
+   *
+   * Note: :has-text() selectors are Playwright-specific and will fail
+   * browser querySelectorAll validation — they appear as candidates only.
+   *
    * @param {Element} el
    * @param {Document|ShadowRoot} root
    * @returns {Array<{selector:string, score:number}>}
@@ -86,54 +221,129 @@ const SelectorEngine = (() => {
     const tag = el.tagName.toLowerCase();
     const candidates = [];
 
-    // data-testid (score 100)
-    const testId = el.getAttribute('data-testid');
-    if (testId) candidates.push({ selector: `[data-testid="${cssEscape(testId)}"]`, score: 100 });
+    // ── Testing-specific data-* attributes (score 100) ───────────────────────
+    for (const attr of TEST_DATA_ATTRS) {
+      const val = el.getAttribute(attr);
+      if (val) candidates.push({ selector: `[${attr}="${cssEscape(val)}"]`, score: 100 });
+    }
 
-    // data-cy (score 100)
-    const dataCy = el.getAttribute('data-cy');
-    if (dataCy) candidates.push({ selector: `[data-cy="${cssEscape(dataCy)}"]`, score: 100 });
+    // data-id (score 90, penalized if contains hash pattern)
+    const dataId = el.getAttribute('data-id');
+    if (dataId) {
+      const penalty = UNSTABLE_PATTERN.test(dataId) ? 50 : 0;
+      candidates.push({ selector: `[data-id="${cssEscape(dataId)}"]`, score: 90 - penalty });
+    }
 
-    // Static id (score 85, penalized if unstable)
+    // ── Role + accessible name combination (score 95) ─────────────────────────
+    // Most semantically stable selector: combines ARIA role with accessible name.
+    // Maps to Playwright's getByRole('role', { name: '...' }) in compilers.js.
+    const explicitRole = el.getAttribute('role');
+    const implicitRole = getImplicitRole(el);
+    const effectiveRole = explicitRole || implicitRole;
+    const ariaLabelVal = el.getAttribute('aria-label');
+
+    if (effectiveRole && ariaLabelVal) {
+      if (explicitRole) {
+        // Explicit role + aria-label: fully explicit, highest confidence
+        candidates.push({
+          selector: `${tag}[role="${cssEscape(explicitRole)}"][aria-label="${cssEscape(ariaLabelVal)}"]`,
+          score: 95
+        });
+      } else {
+        // Implicit role (from tag) + aria-label: tag + aria-label combo
+        candidates.push({
+          selector: `${tag}[aria-label="${cssEscape(ariaLabelVal)}"]`,
+          score: 95
+        });
+      }
+    }
+
+    // ── Static id (score 85) ─────────────────────────────────────────────────
     const id = el.id;
     if (id) {
       const penalty = UNSTABLE_PATTERN.test(id) ? 50 : 0;
       candidates.push({ selector: `#${cssEscape(id)}`, score: 85 - penalty });
     }
 
-    // aria-label (score 75)
-    const ariaLabel = el.getAttribute('aria-label');
-    if (ariaLabel) candidates.push({ selector: `[aria-label="${cssEscape(ariaLabel)}"]`, score: 75 });
-
-    // role (score 72)
-    const role = el.getAttribute('role');
-    if (role) candidates.push({ selector: `${tag}[role="${cssEscape(role)}"]`, score: 72 });
-
-    // name attribute (score 70)
-    const name = el.getAttribute('name');
-    if (name) candidates.push({ selector: `${tag}[name="${cssEscape(name)}"]`, score: 70 });
-
-    // placeholder (score 65)
-    const placeholder = el.getAttribute('placeholder');
-    if (placeholder) candidates.push({ selector: `${tag}[placeholder="${cssEscape(placeholder)}"]`, score: 65 });
-
-    // innerText (score 60, only short stable text)
-    const text = el.innerText ? el.innerText.trim().substring(0, 50) : '';
-    if (text && text.length < 50 && !text.match(/\d{5,}/)) {
-      candidates.push({ selector: `${tag}:has-text("${text.replace(/"/g, '\\"')}")`, score: 60 });
+    // ── aria-label standalone (score 75) ─────────────────────────────────────
+    if (ariaLabelVal) {
+      candidates.push({ selector: `[aria-label="${cssEscape(ariaLabelVal)}"]`, score: 75 });
     }
 
-    // First CSS class (score 30, penalized if unstable)
+    // ── aria-labelledby (score 73) ────────────────────────────────────────────
+    const ariaLabelledBy = el.getAttribute('aria-labelledby');
+    if (ariaLabelledBy) {
+      candidates.push({ selector: `[aria-labelledby="${cssEscape(ariaLabelledBy)}"]`, score: 73 });
+    }
+
+    // ── Explicit role standalone (score 72) ───────────────────────────────────
+    if (explicitRole) {
+      candidates.push({ selector: `${tag}[role="${cssEscape(explicitRole)}"]`, score: 72 });
+    }
+
+    // ── name attribute (score 70) ─────────────────────────────────────────────
+    const nameVal = el.getAttribute('name');
+    if (nameVal) {
+      candidates.push({ selector: `${tag}[name="${cssEscape(nameVal)}"]`, score: 70 });
+    }
+
+    // ── aria-describedby (score 68) ───────────────────────────────────────────
+    const ariaDescribedBy = el.getAttribute('aria-describedby');
+    if (ariaDescribedBy) {
+      candidates.push({ selector: `[aria-describedby="${cssEscape(ariaDescribedBy)}"]`, score: 68 });
+    }
+
+    // ── aria-controls (score 68) ──────────────────────────────────────────────
+    const ariaControls = el.getAttribute('aria-controls');
+    if (ariaControls) {
+      candidates.push({ selector: `[aria-controls="${cssEscape(ariaControls)}"]`, score: 68 });
+    }
+
+    // ── Associated <label> text (score 68) ───────────────────────────────────
+    // Enables Playwright's getByLabel('...') in compilers.js.
+    // CSS fallback uses the element's id or name selector.
+    const labelText = getAssociatedLabelText(el);
+    if (labelText && labelText.length < 80) {
+      const escapedLabel = cssEscape(labelText);
+      // Store in a recognizable format: the compiler detects [data-label="..."] and converts
+      // to getByLabel('...') for Playwright; other frameworks ignore or use the fallback.
+      candidates.push({ selector: `[data-label="${escapedLabel}"]`, score: 68, labelText });
+    }
+
+    // ── placeholder (score 65) ───────────────────────────────────────────────
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder) {
+      candidates.push({ selector: `${tag}[placeholder="${cssEscape(placeholder)}"]`, score: 65 });
+    }
+
+    // ── aria-owns (score 65) ──────────────────────────────────────────────────
+    const ariaOwns = el.getAttribute('aria-owns');
+    if (ariaOwns) {
+      candidates.push({ selector: `[aria-owns="${cssEscape(ariaOwns)}"]`, score: 65 });
+    }
+
+    // ── Visible text (score 60 / 58) ─────────────────────────────────────────
+    // :has-text() is Playwright-specific — not valid browser CSS.
+    // When the element has a known role, the text combo scores slightly higher (60)
+    // because it maps to getByRole('role', { name: /text/i }) in Playwright.
+    const rawText = el.innerText ? el.innerText.trim().replace(/\s+/g, ' ').substring(0, 50) : '';
+    if (rawText && rawText.length < 50 && !/\d{5,}/.test(rawText)) {
+      const escapedText = rawText.replace(/"/g, '\\"');
+      const textScore = effectiveRole ? 60 : 58;
+      candidates.push({ selector: `${tag}:has-text("${escapedText}")`, score: textScore });
+    }
+
+    // ── First CSS class (score 30, penalized if unstable) ────────────────────
     if (el.classList && el.classList.length > 0) {
       const cls = el.classList[0];
       const penalty = UNSTABLE_PATTERN.test(cls) ? 50 : 0;
       candidates.push({ selector: `.${cssEscape(cls)}`, score: 30 - penalty });
     }
 
-    // Tag name only (score 10)
+    // ── Tag name only (score 10) ──────────────────────────────────────────────
     candidates.push({ selector: tag, score: 10 });
 
-    // nth-child positional fallback (score 5)
+    // ── nth-child positional fallback (score 5) ───────────────────────────────
     const nth = getNthChild(el);
     const parentTag = el.parentElement ? el.parentElement.tagName.toLowerCase() : '';
     if (parentTag) {
@@ -191,7 +401,7 @@ const SelectorEngine = (() => {
   /**
    * Build a "host-selector >>> inner-selector" chain for shadow DOM elements.
    * @param {Element} el
-   * @returns {string|null} Combined selector or null if not in shadow DOM.
+   * @returns {string|null}
    */
   function buildShadowSelector(el) {
     const parts = [];
@@ -223,16 +433,18 @@ const SelectorEngine = (() => {
    */
   function buildBestSelectorForRoot(el, root = document) {
     const candidates = buildCandidates(el, root);
-    // Sort by score descending
     candidates.sort((a, b) => b.score - a.score);
 
     for (const candidate of candidates) {
       if (candidate.score <= 0) continue;
+
+      // :has-text() and [data-label="..."] are not valid browser CSS — skip for primary selector
+      if (candidate.selector.includes(':has-text(') || candidate.selector.startsWith('[data-label=')) continue;
+
       const matches = scopedQuerySelectorAll(candidate.selector, root);
       if (matches.length === 1) return candidate.selector;
 
       if (matches.length > 1) {
-        // Try climbing up to 5 ancestors to find a stable scoping ancestor
         let ancestor = el.parentElement;
         for (let i = 0; i < 5 && ancestor && ancestor !== root; i++) {
           if (ancestor.id && !UNSTABLE_PATTERN.test(ancestor.id)) {
@@ -249,15 +461,12 @@ const SelectorEngine = (() => {
       }
     }
 
-    // Final fallback: positional selector
     return buildPositionalSelector(el, root);
   }
 
   /**
    * Get the iframe chain from the current frame to the top frame.
-   * Since content scripts cannot directly access parent frame DOM,
-   * we build the chain using window.frameElement.
-   * @returns {string[]} Array of iframe selectors from top to current frame.
+   * @returns {string[]}
    */
   function getFrameChain() {
     const chain = [];
@@ -291,7 +500,6 @@ const SelectorEngine = (() => {
     getBestSelector(element, context = document) {
       const frameChain = getFrameChain();
 
-      // Check for shadow DOM
       const shadowSel = buildShadowSelector(element);
       if (shadowSel) {
         return { selector: shadowSel, score: 70, frameChain };
@@ -310,9 +518,11 @@ const SelectorEngine = (() => {
     },
 
     /**
-     * Get top 3 scored candidates for an element (used in Alt+click picker).
+     * Get top scored candidates for an element (up to 6).
+     * Includes Playwright-only candidates (:has-text, [data-label]) that are
+     * filtered out of the primary selector but shown in the candidates panel.
      * @param {Element} element
-     * @returns {Array<{selector: string, score: number}>}
+     * @returns {Array<{selector: string, score: number, unique?: boolean, labelText?: string}>}
      */
     getCandidates(element) {
       const root = element.getRootNode() instanceof ShadowRoot
@@ -322,42 +532,61 @@ const SelectorEngine = (() => {
       const candidates = buildCandidates(element, root);
       candidates.sort((a, b) => b.score - a.score);
 
-      // Filter to unique, valid selectors and return top 3
       const seen = new Set();
       const result = [];
+
       for (const c of candidates) {
         if (seen.has(c.selector)) continue;
         seen.add(c.selector);
-        const matches = scopedQuerySelectorAll(c.selector, root);
-        if (matches.length >= 1) {
-          result.push({ ...c, unique: matches.length === 1 });
+
+        // :has-text() and [data-label] are Playwright-only — include as candidates
+        // but mark uniqueness as null (cannot be validated via querySelectorAll)
+        const isPlaywrightOnly = c.selector.includes(':has-text(') || c.selector.startsWith('[data-label=');
+        if (isPlaywrightOnly) {
+          result.push({ ...c, unique: null });
+        } else {
+          const matches = scopedQuerySelectorAll(c.selector, root);
+          if (matches.length >= 1) {
+            result.push({ ...c, unique: matches.length === 1 });
+          }
         }
-        if (result.length >= 3) break;
+
+        if (result.length >= 6) break;
       }
+
       return result;
     },
 
     /**
      * Recompute score for a given selector string against the current DOM.
-     * Used for real-time validation in popup editor.
+     * Used for real-time validation in the popup editor.
      * @param {string} selector
      * @returns {{valid: boolean, unique: boolean, count: number, score: number}}
      */
     getScore(selector) {
       try {
+        // Playwright-only selectors cannot be validated in the browser
+        if (selector.includes(':has-text(') || selector.startsWith('[data-label=')) {
+          return { valid: true, unique: null, count: null, score: 60, playwrightOnly: true };
+        }
+
         const matches = scopedQuerySelectorAll(selector, document);
         const count = matches.length;
         const unique = count === 1;
 
-        // Heuristic score based on selector characteristics
         let score = 0;
-        if (selector.includes('data-testid')) score = 100;
-        else if (selector.includes('data-cy')) score = 100;
+        if (TEST_DATA_ATTRS.some(a => selector.includes(a))) score = 100;
+        else if (selector.includes('data-id=')) score = 90;
+        else if (selector.match(/\w+\[role="[^"]+"\]\[aria-label="[^"]+"\]/)) score = 95;
+        else if (selector.match(/\w+\[aria-label="[^"]+"\]/)) score = 95;
         else if (selector.startsWith('#')) score = 85;
-        else if (selector.includes('aria-label')) score = 75;
+        else if (selector.includes('aria-label=')) score = 75;
+        else if (selector.includes('aria-labelledby=')) score = 73;
         else if (selector.includes('role=')) score = 72;
         else if (selector.includes('name=')) score = 70;
+        else if (selector.includes('aria-describedby=') || selector.includes('aria-controls=')) score = 68;
         else if (selector.includes('placeholder=')) score = 65;
+        else if (selector.includes('aria-owns=')) score = 65;
         else if (selector.startsWith('.')) score = 30;
         else if (selector.includes('nth-child')) score = 5;
         else score = 10;

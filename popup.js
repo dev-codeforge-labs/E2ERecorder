@@ -53,6 +53,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   let activePanel     = 'panel-recorder';
   let newErrorCount   = 0;         // Unseen errors for badge
   let suppressNextStateRender = false; // Set before local-only mutations to avoid full re-render
+  let replayResults   = new Map(); // eventId → { status, error } — persists across renders
 
   // ─── Initialisation ────────────────────────────────────────────────────────
 
@@ -156,6 +157,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     // Event list
     renderEventList(events, suggestedAssertions || []);
+    reapplyReplayStatus();
 
     // Editor toolbar (expand/collapse all) — visible only when there are candidate rows
     const hasCandidates = (events || []).some(e => e.selectorCandidates && e.selectorCandidates.length > 0);
@@ -635,13 +637,14 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   // ─── Replay status helpers ────────────────────────────────────────────────
 
   function clearReplayStatus() {
+    replayResults.clear();
     eventList.querySelectorAll('.replay-status').forEach(el => el.remove());
     eventList.querySelectorAll('.event-row').forEach(row => {
       row.classList.remove('replay-ok', 'replay-fail', 'replay-running', 'replay-skip');
     });
   }
 
-  function setReplayStatus(eventId, status, error) {
+  function applyReplayStatusToDOM(eventId, status, error) {
     const row = eventList.querySelector(`[data-event-id="${eventId}"]`);
     if (!row) return;
 
@@ -652,7 +655,6 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     if (!indicator) {
       indicator = document.createElement('span');
       indicator.className = 'replay-status';
-      // Insert as the last child of the row (after delete btn)
       row.appendChild(indicator);
     }
 
@@ -661,8 +663,18 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     indicator.className = `replay-status replay-status-${status}`;
     indicator.title = error ? `Error: ${error}` : status;
 
-    // Scroll the failing row into view
     if (status === 'fail') row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  function setReplayStatus(eventId, status, error) {
+    replayResults.set(eventId, { status, error });
+    applyReplayStatusToDOM(eventId, status, error);
+  }
+
+  function reapplyReplayStatus() {
+    for (const [eventId, { status, error }] of replayResults) {
+      applyReplayStatusToDOM(eventId, status, error);
+    }
   }
 
   // ─── Selector candidates panel ─────────────────────────────────────────────
@@ -947,15 +959,24 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
   function SelectorEngine_getScoreSafe(selector) {
     // SelectorEngine is not available in popup context (it's a content script module).
-    // Provide a heuristic score inline.
+    // Provide a heuristic score inline — must stay in sync with selectors.js priority table.
     if (!selector) return { score: 0 };
     let score = 0;
-    if (selector.includes('data-testid') || selector.includes('data-cy')) score = 100;
+    const TEST_ATTRS = ['data-testid', 'data-cy', 'data-qa', 'data-test', 'data-automation', 'data-e2e'];
+    if (TEST_ATTRS.some(a => selector.includes(a))) score = 100;
+    else if (selector.includes('data-id=')) score = 90;
+    else if (selector.match(/\w+\[role="[^"]+"\]\[aria-label="[^"]+"\]/)) score = 95;
+    else if (selector.match(/\w+\[aria-label="[^"]+"\]/)) score = 95;
     else if (selector.startsWith('#')) score = 85;
-    else if (selector.includes('aria-label')) score = 75;
+    else if (selector.startsWith('[aria-label=')) score = 75;
+    else if (selector.includes('aria-labelledby=')) score = 73;
     else if (selector.includes('role=')) score = 72;
     else if (selector.includes('name=')) score = 70;
+    else if (selector.includes('aria-describedby=') || selector.includes('aria-controls=')) score = 68;
+    else if (selector.startsWith('[data-label=')) score = 68;
     else if (selector.includes('placeholder=')) score = 65;
+    else if (selector.includes('aria-owns=')) score = 65;
+    else if (selector.includes(':has-text(')) score = 60;
     else if (selector.startsWith('.')) score = 30;
     else if (selector.includes('nth-child')) score = 5;
     else score = 10;

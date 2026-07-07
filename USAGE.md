@@ -122,7 +122,7 @@ The popup has two main panels accessible via the tab bar at the top:
 
 ### Sensitive data
 
-Password fields and inputs whose `name` or `id` match patterns like `password`, `token`, `api_key`, or `cvv` are **automatically masked**. The recorded value is replaced with `ENV_SECRET_PARAM`. The real value is never stored anywhere.
+Password fields and inputs whose `name`, `id`, or `aria-label` match patterns like `password`, `passwd`, `secret`, `token`, `api_key`, or `cvv` (plus credit-card and SSN patterns) are **automatically masked**. The recorded value is replaced with `ENV_SECRET_PARAM`. The real value is never stored anywhere.
 
 ---
 

@@ -21,17 +21,45 @@ if (typeof StateStore === 'undefined') {
 // This is intentionally NOT persisted — it is only needed within the lifecycle of a browser session.
 const tabContextMap = {};
 
+// ─── Serialized state mutation ────────────────────────────────────────────────
+//
+// Every mutation follows read → modify → write. Two concurrent handlers (e.g. a
+// RECORD_EVENT arriving while a LOG_ENTRY is mid-write) would both read the same
+// snapshot and the second write would silently drop the first one's change.
+// withState() chains all mutations on a single promise queue so each one sees
+// the previous one's result.
+
+let mutationChain = Promise.resolve();
+
+/**
+ * Run a state mutation exclusively. The mutator receives the fresh state,
+ * modifies it in place, and may return a value passed through to the caller.
+ * @param {(state: object) => any | Promise<any>} mutator
+ * @returns {Promise<{state: object, result: any}>}
+ */
+function withState(mutator) {
+  const task = mutationChain.then(async () => {
+    const state = await StateStore.get();
+    const result = await mutator(state);
+    await StateStore.set(state);
+    return { state, result };
+  });
+  // Keep the chain alive even if this task fails
+  mutationChain = task.then(() => {}, () => {});
+  return task;
+}
+
 // ─── Internal logger ──────────────────────────────────────────────────────────
 
 async function appendLog(level, source, msg) {
   try {
-    const state = await StateStore.get();
-    if (!state.logs) state.logs = [];
-    state.logs.push({ ts: Date.now(), level, source, msg: String(msg) });
-    if (state.logs.length > StateStore.MAX_LOGS) {
-      state.logs = state.logs.slice(-StateStore.MAX_LOGS);
-    }
-    await StateStore.set(state);
+    const { state } = await withState((s) => {
+      if (!s.logs) s.logs = [];
+      s.logs.push({ ts: Date.now(), level, source, msg: String(msg) });
+      if (s.logs.length > StateStore.MAX_LOGS) {
+        s.logs = s.logs.slice(-StateStore.MAX_LOGS);
+      }
+    });
     browser.runtime.sendMessage({ type: 'LOGS_UPDATED', logs: state.logs }).catch(() => {});
   } catch (e) {
     console.error('[E2ERecorder] appendLog failed:', e);
@@ -95,21 +123,24 @@ async function handleMessage(message, sender) {
 
     // ── Record a new interaction event ──
     case 'RECORD_EVENT': {
-      const state = await StateStore.get();
-      if (!state.isRecording) return { ok: false, reason: 'Not recording' };
-
-      const event = {
-        ...message.event,
-        id: message.event.id || crypto.randomUUID(),
-        tabId: sender.tab ? sender.tab.id : message.event.tabId,
-        frameId: sender.frameId || 0,
-        timestamp: message.event.timestamp || Date.now()
-      };
-
-      state.events.push(event);
-      await StateStore.set(state);
+      let recorded = false;
+      let logLine = '';
+      const { state } = await withState((s) => {
+        if (!s.isRecording) return;
+        const event = {
+          ...message.event,
+          id: message.event.id || crypto.randomUUID(),
+          tabId: sender.tab ? sender.tab.id : message.event.tabId,
+          frameId: sender.frameId || 0,
+          timestamp: message.event.timestamp || Date.now()
+        };
+        s.events.push(event);
+        recorded = true;
+        logLine = `Event: [${event.type}] ${event.selector || event.url || event.key || ''} tab=${event.tabId} frame=${event.frameId}`;
+      });
+      if (!recorded) return { ok: false, reason: 'Not recording' };
       await broadcast({ type: 'STATE_UPDATED', state });
-      bgLog('info', `Event: [${event.type}] ${event.selector || event.url || event.key || ''} tab=${event.tabId} frame=${event.frameId}`);
+      bgLog('info', logLine);
       return { ok: true };
     }
 
@@ -122,9 +153,7 @@ async function handleMessage(message, sender) {
 
     // ── Clear all log entries ──
     case 'CLEAR_LOGS': {
-      const state = await StateStore.get();
-      state.logs = [];
-      await StateStore.set(state);
+      await withState((s) => { s.logs = []; });
       browser.runtime.sendMessage({ type: 'LOGS_UPDATED', logs: [] }).catch(() => {});
       return { ok: true };
     }
@@ -132,29 +161,25 @@ async function handleMessage(message, sender) {
     // ── Start a new recording session ──
     case 'START_RECORDING': {
       await StateStore.reset();
-      const state = await StateStore.get();
-      state.isRecording = true;
-      state.initialUrl = message.initialUrl || '';
-
       const tabId = sender.tab ? sender.tab.id : message.tabId;
-      if (tabId) {
-        state.tabs[tabId] = { role: 'primary', url: message.initialUrl || '' };
-      }
-
-      // Emit initial navigate event
-      if (message.initialUrl) {
-        state.events.push({
-          id: crypto.randomUUID(),
-          type: 'navigate',
-          url: message.initialUrl,
-          tabId,
-          frameId: 0,
-          frameChain: [],
-          timestamp: Date.now()
-        });
-      }
-
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        s.isRecording = true;
+        s.initialUrl = message.initialUrl || '';
+        if (tabId) {
+          s.tabs[tabId] = { role: 'primary', url: message.initialUrl || '' };
+        }
+        if (message.initialUrl) {
+          s.events.push({
+            id: crypto.randomUUID(),
+            type: 'navigate',
+            url: message.initialUrl,
+            tabId,
+            frameId: 0,
+            frameChain: [],
+            timestamp: Date.now()
+          });
+        }
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       bgLog('info', `Recording started: ${message.initialUrl || '(no url)'} tab=${tabId}`);
       return { ok: true };
@@ -162,10 +187,10 @@ async function handleMessage(message, sender) {
 
     // ── Stop the current recording session ──
     case 'STOP_RECORDING': {
-      const state = await StateStore.get();
-      state.isRecording = false;
-      state.isAssertionMode = false;
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        s.isRecording = false;
+        s.isAssertionMode = false;
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       bgLog('info', `Recording stopped. Total events: ${state.events.length}`);
       return { ok: true };
@@ -173,9 +198,9 @@ async function handleMessage(message, sender) {
 
     // ── Toggle assertion capture mode ──
     case 'TOGGLE_ASSERTION_MODE': {
-      const state = await StateStore.get();
-      state.isAssertionMode = !state.isAssertionMode;
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        s.isAssertionMode = !s.isAssertionMode;
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
@@ -188,82 +213,81 @@ async function handleMessage(message, sender) {
 
     // ── Delete an event by id ──
     case 'DELETE_EVENT': {
-      const state = await StateStore.get();
-      state.events = state.events.filter(e => e.id !== message.eventId);
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        s.events = s.events.filter(e => e.id !== message.eventId);
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
 
     // ── Reorder events array ──
     case 'REORDER_EVENTS': {
-      const state = await StateStore.get();
-      // message.events is the new ordered array of event objects
-      state.events = message.events;
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        // message.events is the new ordered array of event objects
+        s.events = message.events;
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
 
     // ── Insert a manually-authored event at a specific index ──
     case 'INSERT_EVENT': {
-      const state = await StateStore.get();
-      const event = {
-        ...message.event,
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        manual: true
-      };
-      const idx = (message.afterIndex != null) ? message.afterIndex + 1 : state.events.length;
-      state.events.splice(idx, 0, event);
-      await StateStore.set(state);
+      let idx = 0;
+      const { state } = await withState((s) => {
+        const event = {
+          ...message.event,
+          id: crypto.randomUUID(),
+          timestamp: Date.now(),
+          manual: true
+        };
+        idx = (message.afterIndex != null) ? message.afterIndex + 1 : s.events.length;
+        s.events.splice(idx, 0, event);
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
-      bgLog('info', `Manual event inserted at index ${idx}: ${event.type}`);
+      bgLog('info', `Manual event inserted at index ${idx}: ${message.event.type}`);
       return { ok: true };
     }
 
     // ── Update the selector for a specific event ──
     case 'UPDATE_EVENT_SELECTOR': {
-      const state = await StateStore.get();
-      const ev = state.events.find(e => e.id === message.eventId);
-      if (ev) {
-        ev.selector = message.selector;
-      }
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        const ev = s.events.find(e => e.id === message.eventId);
+        if (ev) ev.selector = message.selector;
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
 
     // ── Accept a suggested assertion ──
     case 'ACCEPT_ASSERTION': {
-      const state = await StateStore.get();
-      const assertion = state.suggestedAssertions.find(a => a.id === message.assertionId);
-      if (assertion) assertion.accepted = true;
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        const assertion = s.suggestedAssertions.find(a => a.id === message.assertionId);
+        if (assertion) assertion.accepted = true;
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
 
     // ── Discard a suggested assertion ──
     case 'DISCARD_ASSERTION': {
-      const state = await StateStore.get();
-      const assertion = state.suggestedAssertions.find(a => a.id === message.assertionId);
-      if (assertion) assertion.accepted = false;
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        const assertion = s.suggestedAssertions.find(a => a.id === message.assertionId);
+        if (assertion) assertion.accepted = false;
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
 
     // ── Add a new suggested assertion (from content script assertion mode click) ──
     case 'ADD_ASSERTION': {
-      const state = await StateStore.get();
-      const assertion = {
-        ...message.assertion,
-        id: message.assertion.id || crypto.randomUUID(),
-        accepted: null
-      };
-      state.suggestedAssertions.push(assertion);
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        const assertion = {
+          ...message.assertion,
+          id: message.assertion.id || crypto.randomUUID(),
+          accepted: null
+        };
+        s.suggestedAssertions.push(assertion);
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
@@ -278,12 +302,12 @@ async function handleMessage(message, sender) {
 
     // ── Discard one candidate selector from an event ──
     case 'DISCARD_SELECTOR_CANDIDATE': {
-      const state = await StateStore.get();
-      const ev = state.events.find(e => e.id === message.eventId);
-      if (ev && ev.selectorCandidates) {
-        ev.selectorCandidates = ev.selectorCandidates.filter(c => c.selector !== message.selector);
-      }
-      await StateStore.set(state);
+      const { state } = await withState((s) => {
+        const ev = s.events.find(e => e.id === message.eventId);
+        if (ev && ev.selectorCandidates) {
+          ev.selectorCandidates = ev.selectorCandidates.filter(c => c.selector !== message.selector);
+        }
+      });
       await broadcast({ type: 'STATE_UPDATED', state });
       return { ok: true };
     }
@@ -343,16 +367,24 @@ async function handleMessage(message, sender) {
           try {
             if (event.type === 'navigate') {
               await browser.tabs.update(tabId, { url: event.url });
-              // Wait for page to be ready before continuing
+              // Wait for page to be ready before continuing.
+              // finish() is idempotent so the safety timeout and the
+              // onUpdated listener can never leak or double-resolve.
               await new Promise(resolve => {
+                let settled = false;
+                let safetyTimer = null;
+                const finish = () => {
+                  if (settled) return;
+                  settled = true;
+                  browser.tabs.onUpdated.removeListener(onUpdated);
+                  if (safetyTimer) clearTimeout(safetyTimer);
+                  resolve();
+                };
                 const onUpdated = (tid, info) => {
-                  if (tid === tabId && info.status === 'complete') {
-                    browser.tabs.onUpdated.removeListener(onUpdated);
-                    resolve();
-                  }
+                  if (tid === tabId && info.status === 'complete') finish();
                 };
                 browser.tabs.onUpdated.addListener(onUpdated);
-                setTimeout(resolve, 5000); // safety timeout
+                safetyTimer = setTimeout(finish, 5000);
               });
               await new Promise(r => setTimeout(r, 600)); // let content script init
               sendProgress(event.id, 'ok');
@@ -385,17 +417,66 @@ async function handleMessage(message, sender) {
   }
 }
 
+// ─── SPA navigation tracking (pushState / replaceState / popstate / hash) ─────
+//
+// Content scripts run in an isolated world and cannot see the page calling
+// history.pushState, so SPA route changes (React Router, Angular Router, …)
+// are invisible to them. webNavigation events fire for all of these.
+
+/**
+ * Record a navigate event for a tab that is part of the recording session.
+ * Deduplicates consecutive navigations to the same URL in the same tab.
+ */
+async function recordNavigation(tabId, url) {
+  let recorded = false;
+  const { state } = await withState((s) => {
+    if (!s.isRecording || !s.tabs[tabId]) return;
+    const last = s.events[s.events.length - 1];
+    if (last && last.type === 'navigate' && last.url === url && last.tabId === tabId) return;
+    s.events.push({
+      id: crypto.randomUUID(),
+      type: 'navigate',
+      url,
+      tabId,
+      frameId: 0,
+      frameChain: [],
+      timestamp: Date.now()
+    });
+    recorded = true;
+  });
+  if (recorded) {
+    await broadcast({ type: 'STATE_UPDATED', state });
+    bgLog('info', `SPA navigation: ${url} tab=${tabId}`);
+  }
+}
+
+if (browser.webNavigation) {
+  // pushState / replaceState / popstate
+  browser.webNavigation.onHistoryStateUpdated.addListener((details) => {
+    if (details.frameId !== 0) return;
+    recordNavigation(details.tabId, details.url);
+  });
+
+  // hashchange
+  browser.webNavigation.onReferenceFragmentUpdated.addListener((details) => {
+    if (details.frameId !== 0) return;
+    recordNavigation(details.tabId, details.url);
+  });
+}
+
 // ─── Tab lifecycle listeners ──────────────────────────────────────────────────
 
 browser.tabs.onCreated.addListener(async (tab) => {
-  const state = await StateStore.get();
-  if (!state.isRecording) return;
-
   const openerTabId = tab.openerTabId;
-  if (openerTabId && state.tabs[openerTabId]) {
-    // The opener tab's last click event opened a new context
-    // Flag the most recent click event from that tab
-    const lastClick = [...state.events]
+  if (!openerTabId) return;
+
+  let registered = false;
+  const { state } = await withState((s) => {
+    if (!s.isRecording || !s.tabs[openerTabId]) return;
+
+    // The opener tab's last click event opened a new context —
+    // flag the most recent click event from that tab
+    const lastClick = [...s.events]
       .reverse()
       .find(e => e.tabId === openerTabId && e.type === 'click');
 
@@ -405,32 +486,37 @@ browser.tabs.onCreated.addListener(async (tab) => {
     }
 
     // Register new tab as secondary
-    state.tabs[tab.id] = { role: 'secondary', openerTabId };
-    tabContextMap[tab.id] = openerTabId;
+    s.tabs[tab.id] = { role: 'secondary', openerTabId };
+    registered = true;
+  });
 
-    await StateStore.set(state);
+  if (registered) {
+    tabContextMap[tab.id] = openerTabId;
     await broadcast({ type: 'STATE_UPDATED', state });
   }
 });
 
 browser.tabs.onRemoved.addListener(async (tabId) => {
-  const state = await StateStore.get();
-  if (!state.isRecording) return;
-  if (!state.tabs[tabId]) return;
+  let removed = false;
+  const { state } = await withState((s) => {
+    if (!s.isRecording || !s.tabs[tabId]) return;
 
-  // Emit a closeContext event for the removed tab
-  state.events.push({
-    id: crypto.randomUUID(),
-    type: 'closeContext',
-    tabId,
-    frameId: 0,
-    frameChain: [],
-    timestamp: Date.now()
+    // Emit a closeContext event for the removed tab
+    s.events.push({
+      id: crypto.randomUUID(),
+      type: 'closeContext',
+      tabId,
+      frameId: 0,
+      frameChain: [],
+      timestamp: Date.now()
+    });
+
+    delete s.tabs[tabId];
+    removed = true;
   });
 
-  delete state.tabs[tabId];
-  delete tabContextMap[tabId];
-
-  await StateStore.set(state);
-  await broadcast({ type: 'STATE_UPDATED', state });
+  if (removed) {
+    delete tabContextMap[tabId];
+    await broadcast({ type: 'STATE_UPDATED', state });
+  }
 });
