@@ -258,6 +258,16 @@ async function handleMessage(message, sender) {
       return { ok: true };
     }
 
+    // ── Update the value for a specific event (fill, selectOption, fileUpload) ──
+    case 'UPDATE_EVENT_VALUE': {
+      const { state } = await withState((s) => {
+        const ev = s.events.find(e => e.id === message.eventId);
+        if (ev) ev.value = message.value;
+      });
+      await broadcast({ type: 'STATE_UPDATED', state });
+      return { ok: true };
+    }
+
     // ── Accept a suggested assertion ──
     case 'ACCEPT_ASSERTION': {
       const { state } = await withState((s) => {

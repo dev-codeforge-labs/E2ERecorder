@@ -1,6 +1,6 @@
 # E2E Recorder v2 — Privacy Policy
 
-**Last updated: June 2026 | Version 2.0.0**
+**Last updated: July 2026 | Version 2.0.1**
 
 > **100% Local** — E2E Recorder v2 does **not** collect, transmit, sell, or share any personal data or browsing information with any third party. All data processed by this extension stays exclusively on your device.
 
@@ -42,6 +42,13 @@ All recorded data (events, selectors, generated test code, extension logs) is st
 ## 4. Sensitive data handling
 
 If a form field is detected as a password field (`type="password"`) or its `name`, `id`, or `aria-label` matches common patterns for sensitive credentials (`password`, `passwd`, `secret`, `token`, `api_key`, `cvv`, credit-card and SSN patterns), the extension automatically replaces the typed value with the placeholder `ENV_SECRET_PARAM` and marks the event as masked. **The actual secret value is never stored.**
+
+After recording, you can edit masked values (and any other values) in the event editor. Click the ⚙ button on a `fill`, `selectOption`, or `fileUpload` event to expand the candidates panel and modify the value. This is useful for:
+- Replacing masked passwords with test credentials or variable references (e.g., `${PASSWORD}`)
+- Parameterizing values for reuse across different test runs
+- Using fixture references or environment variables
+
+When you modify a value, only the new value you enter is used in the generated test code — the original captured value is discarded.
 
 ---
 
