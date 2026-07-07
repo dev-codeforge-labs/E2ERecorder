@@ -742,10 +742,28 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       const saveBtn = document.createElement('button');
       saveBtn.className = 'btn btn-secondary btn-sm';
       saveBtn.textContent = 'Save value';
-      saveBtn.addEventListener('click', () => {
+      saveBtn.addEventListener('click', async () => {
         suppressNextStateRender = true;
-        sendMsg({ type: 'UPDATE_EVENT_VALUE', eventId: event.id, value: valueInput.value });
+        saveBtn.disabled = true;
+        const resp = await sendMsg({ type: 'UPDATE_EVENT_VALUE', eventId: event.id, value: valueInput.value });
+        saveBtn.disabled = false;
+        if (!resp || !resp.ok) {
+          saveBtn.textContent = 'Error';
+          setTimeout(() => { saveBtn.textContent = 'Save value'; }, 1500);
+          return;
+        }
         event.value = valueInput.value;
+        // Reflect the new value in the parent row without a full re-render
+        const parentRow = panel.previousElementSibling;
+        if (parentRow) {
+          const valueSpan = parentRow.querySelector('.event-value');
+          if (valueSpan) {
+            valueSpan.textContent = event.value;
+            valueSpan.title = event.value;
+          }
+        }
+        saveBtn.textContent = 'Saved ✓';
+        setTimeout(() => { saveBtn.textContent = 'Save value'; }, 1500);
       });
 
       saveBtnRow.appendChild(saveBtn);
