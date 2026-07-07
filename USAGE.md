@@ -1,6 +1,6 @@
 # E2E Recorder v2 — User Guide
 
-**Version 2.0.0 · Works on Firefox 109+ and Chrome/Edge 88+**
+**Version 2.0.1 · Works on Firefox 109+ and Chrome/Edge 88+**
 
 E2E Recorder v2 captures your browser interactions and converts them into production-ready automated test scripts for **Playwright**, **Cypress**, and **Selenium** — no AI, no cloud, no external dependencies.
 
@@ -173,6 +173,16 @@ Click on the selector text in any row. An input field appears with real-time val
 - **Red border** — selector matches nothing
 
 Press **Enter** to confirm or **Escape** to cancel.
+
+### Edit a value (for fill, selectOption, fileUpload)
+Click the **⚙** button on any `fill`, `selectOption`, or `fileUpload` event to expand the candidates panel. A **Value** field appears at the top:
+- If the value was masked (🔒) during capture — typically password fields — you can now edit it. Replace with:
+  - A test password (e.g. `test_password_123`)
+  - A variable reference (e.g. `${PASSWORD}` or `{{admin_pwd}}`)
+  - Any parametrized format your test framework uses
+- For non-masked values, edit to reuse or parameterize test data
+
+Click **Save value** to apply the change. The generated test code will use your new value.
 
 ### Insert a new step
 Click the **+** button that appears between rows (or before the first / after the last row). A form lets you choose an action type and fill in the required fields:

@@ -688,6 +688,71 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     header.innerHTML = '<span>Selector candidates</span><span class="candidates-hint">Test each one against the active tab, then choose which to use.</span>';
     panel.appendChild(header);
 
+    // Value editor section (for fill, selectOption, fileUpload events)
+    if (event.type === 'fill' || event.type === 'selectOption' || event.type === 'fileUpload') {
+      const valueSection = document.createElement('div');
+      valueSection.className = 'value-editor-section';
+      Object.assign(valueSection.style, {
+        borderBottom: '1px solid #e5e7eb',
+        paddingBottom: '8px',
+        marginBottom: '8px'
+      });
+
+      const valueLabel = document.createElement('div');
+      valueLabel.style.fontSize = '12px';
+      valueLabel.style.fontWeight = 'bold';
+      valueLabel.style.color = '#4b5563';
+      valueLabel.style.marginBottom = '4px';
+      valueLabel.textContent = event.masked ? '🔒 Value (masked in capture):' : 'Value:';
+      valueSection.appendChild(valueLabel);
+
+      const valueInput = document.createElement('input');
+      valueInput.type = 'text';
+      valueInput.className = 'value-input';
+      valueInput.value = event.value || '';
+      Object.assign(valueInput.style, {
+        width: '100%',
+        padding: '6px 8px',
+        border: '1px solid #cbd5e1',
+        borderRadius: '4px',
+        fontFamily: 'monospace',
+        fontSize: '11px',
+        boxSizing: 'border-box'
+      });
+
+      if (event.masked) {
+        const hint = document.createElement('div');
+        hint.style.fontSize = '10px';
+        hint.style.color = '#64748b';
+        hint.style.marginTop = '4px';
+        hint.textContent = 'ℹ️ Password was masked. Edit to set test value, variable, or fixture reference (e.g., ${PASSWORD})';
+        valueSection.appendChild(valueInput);
+        valueSection.appendChild(hint);
+      } else {
+        valueSection.appendChild(valueInput);
+      }
+
+      const saveBtnRow = document.createElement('div');
+      Object.assign(saveBtnRow.style, {
+        marginTop: '6px',
+        display: 'flex',
+        gap: '6px'
+      });
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'btn btn-secondary btn-sm';
+      saveBtn.textContent = 'Save value';
+      saveBtn.addEventListener('click', () => {
+        suppressNextStateRender = true;
+        sendMsg({ type: 'UPDATE_EVENT_VALUE', eventId: event.id, value: valueInput.value });
+        event.value = valueInput.value;
+      });
+
+      saveBtnRow.appendChild(saveBtn);
+      valueSection.appendChild(saveBtnRow);
+      panel.appendChild(valueSection);
+    }
+
     const list = document.createElement('div');
     list.className = 'candidates-list';
 
