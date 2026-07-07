@@ -68,9 +68,11 @@
 
 <h2>4. Sensitive data handling</h2>
 <p>
-  If a form field is detected as a password field (type="password") or its name/id
-  matches common patterns for sensitive credentials (e.g. <code>cvv</code>, <code>token</code>,
-  <code>api_key</code>), the extension automatically replaces the typed value with the
+  If a form field is detected as a password field (type="password") or its
+  <code>name</code>, <code>id</code>, or <code>aria-label</code> matches common patterns
+  for sensitive credentials (<code>password</code>, <code>passwd</code>, <code>secret</code>,
+  <code>token</code>, <code>api_key</code>, <code>cvv</code>, credit-card and SSN patterns),
+  the extension automatically replaces the typed value with the
   placeholder <code>ENV_SECRET_PARAM</code> and marks the event as masked.
   <strong>The actual secret value is never stored.</strong>
 </p>
@@ -81,6 +83,7 @@
   <tr><td><code>storage</code></td><td>Store recording state in browser.storage.local</td></tr>
   <tr><td><code>activeTab</code></td><td>Read the URL of the current tab when starting a recording</td></tr>
   <tr><td><code>tabs</code></td><td>Detect when new tabs open during a multi-tab recording session</td></tr>
+  <tr><td><code>webNavigation</code></td><td>Record single-page-app route changes (History API pushState/replaceState and hash navigation) that do not cause a full page load. Active only during a recording session</td></tr>
   <tr><td><code>scripting</code></td><td>Inject the content script into pages when needed</td></tr>
   <tr><td><code>downloads</code></td><td>Save generated test files to your local filesystem via the Download button</td></tr>
   <tr><td><code>&lt;all_urls&gt;</code></td><td>The extension must be able to record interactions on any website the user chooses to test. Without this permission the extension cannot inject the capture script.</td></tr>

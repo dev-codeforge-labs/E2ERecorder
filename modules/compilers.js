@@ -7,52 +7,23 @@ const Compilers = (() => {
 
   // ─── Utility helpers ────────────────────────────────────────────────────────
 
-  /**
-   * Indent every line of a block of code by n spaces.
-   * @param {string} code
-   * @param {number} n
-   * @returns {string}
-   */
   function indent(code, n = 2) {
     const pad = ' '.repeat(n);
     return code.split('\n').map(l => pad + l).join('\n');
   }
 
-  /**
-   * Escape a string for use as a double-quoted string literal.
-   * @param {string} str
-   * @returns {string}
-   */
   function esc(str) {
     return String(str || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
   }
 
-  /**
-   * Escape a string for use as a Python single-quoted string literal.
-   * @param {string} str
-   * @returns {string}
-   */
   function escPy(str) {
     return String(str || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
   }
 
-  /**
-   * Convert a Playwright/CSS selector to a Cypress-compatible locator.
-   * Handles :has-text() pseudo-class.
-   * @param {string} sel
-   * @returns {string}
-   */
   function toCypressLocator(sel) {
-    // :has-text("...") → use cy.contains() approach (handled separately)
     return sel.replace(/:has-text\("([^"]+)"\)/g, '');
   }
 
-  /**
-   * Convert special key names to framework-specific formats.
-   * @param {string} key
-   * @param {'playwright-ts'|'playwright-python'|'cypress'|'selenium'} framework
-   * @returns {string}
-   */
   function formatKey(key, framework) {
     const playwrightMap = {
       Enter: 'Enter', Tab: 'Tab', Escape: 'Escape',
@@ -77,11 +48,6 @@ const Compilers = (() => {
     return key;
   }
 
-  /**
-   * Build a modifier-key combo string for Playwright.
-   * @param {object} event
-   * @returns {string}
-   */
   function playwrightKeyCombo(event) {
     const mods = [];
     if (event.ctrlKey) mods.push('Control');
@@ -92,11 +58,6 @@ const Compilers = (() => {
     return mods.join('+');
   }
 
-  /**
-   * Build a Selenium By locator from a CSS selector string.
-   * @param {string} selector
-   * @returns {string}
-   */
   function seleniumBy(selector) {
     if (selector.startsWith('#')) return `By.ID("${esc(selector.slice(1))}")`;
     if (selector.startsWith('.')) return `By.CLASS_NAME("${esc(selector.slice(1))}")`;
@@ -104,22 +65,153 @@ const Compilers = (() => {
     return `By.CSS_SELECTOR("${esc(selector)}")`;
   }
 
-  /**
-   * Check if a selector refers to shadow DOM (contains ">>>").
-   * @param {string} selector
-   * @returns {boolean}
-   */
   function isShadowSelector(selector) {
     return selector.includes(' >>> ');
   }
 
-  /**
-   * Check if an event has a non-empty frame chain (is inside an iframe).
-   * @param {object} event
-   * @returns {boolean}
-   */
   function isInFrame(event) {
     return Array.isArray(event.frameChain) && event.frameChain.length > 0;
+  }
+
+  // ─── Semantic Playwright locator conversion ──────────────────────────────────
+  //
+  // Converts a CSS selector string into the most appropriate Playwright getBy*
+  // API call. Returns null when no semantic conversion is applicable (caller
+  // falls back to page.locator("css")).
+  //
+  // Recognised patterns (highest priority first):
+  //   [data-testid="x"]                              → getByTestId("x")
+  //   [data-cy|qa|test|automation|e2e="x"]           → locator('[attr="x"]')
+  //   tag[role="r"][aria-label="n"]                  → getByRole("r", { name: "n" })
+  //   tag[aria-label="n"] (implicit role tag)        → getByRole("role", { name: "n" })
+  //   [aria-label="x"]                               → getByLabel("x")
+  //   [data-label="x"]  (associated <label> text)    → getByLabel("x")
+  //   tag[placeholder="x"]                           → getByPlaceholder("x")
+  //   tag:has-text("x") + known role tag             → getByRole("role", { name: /x/i })
+  //   tag:has-text("x") (no role)                    → getByText("x", { exact: false })
+
+  // Tags that map to an implicit ARIA role (used in compiler without DOM access)
+  const TAG_ROLE = {
+    button: 'button', summary: 'button',
+    a: 'link',
+    input: 'textbox', textarea: 'textbox',
+    select: 'combobox',
+    h1: 'heading', h2: 'heading', h3: 'heading',
+    h4: 'heading', h5: 'heading', h6: 'heading',
+    nav: 'navigation', main: 'main', aside: 'complementary',
+    dialog: 'dialog', img: 'img',
+    li: 'listitem', ul: 'list', ol: 'list',
+  };
+
+  /**
+   * Convert a selector to a Playwright TypeScript getBy* locator expression.
+   * Returns a string like `getByTestId("x")` (without leading `page.`) or null.
+   * @param {string} sel
+   * @returns {string|null}
+   */
+  function toPlaywrightLocatorTS(sel) {
+    if (!sel) return null;
+
+    // [data-testid="x"] → getByTestId("x")
+    const testidM = sel.match(/\[data-testid="([^"]+)"\]/);
+    if (testidM) return `getByTestId("${esc(testidM[1])}")`;
+
+    // Other 100-score data-* attrs → keep as locator (no dedicated getBy* API)
+    const dataAttrM = sel.match(/\[(data-(?:cy|qa|test|automation|e2e|id))="([^"]+)"\]/);
+    if (dataAttrM) return `locator('[${dataAttrM[1]}="${esc(dataAttrM[2])}"]')`;
+
+    // [data-label="x"] (associated <label>) → getByLabel("x")
+    const dataLabelM = sel.match(/^\[data-label="([^"]+)"\]$/);
+    if (dataLabelM) return `getByLabel("${esc(dataLabelM[1])}")`;
+
+    // tag[role="r"][aria-label="n"] → getByRole("r", { name: "n" })
+    const roleAriaM = sel.match(/^(\w+)\[role="([^"]+)"\]\[aria-label="([^"]+)"\]$/);
+    if (roleAriaM) return `getByRole("${esc(roleAriaM[2])}", { name: "${esc(roleAriaM[3])}" })`;
+
+    // tag[aria-label="n"] where tag has implicit role → getByRole("role", { name: "n" })
+    const tagAriaM = sel.match(/^(\w+)\[aria-label="([^"]+)"\]$/);
+    if (tagAriaM) {
+      const role = TAG_ROLE[tagAriaM[1]];
+      if (role) return `getByRole("${esc(role)}", { name: "${esc(tagAriaM[2])}" })`;
+    }
+
+    // [aria-label="x"] (no tag) → getByLabel("x")
+    const ariaLabelM = sel.match(/^\[aria-label="([^"]+)"\]$/);
+    if (ariaLabelM) return `getByLabel("${esc(ariaLabelM[1])}")`;
+
+    // tag[placeholder="x"] → getByPlaceholder("x")
+    const placeholderM = sel.match(/^\w+\[placeholder="([^"]+)"\]$/);
+    if (placeholderM) return `getByPlaceholder("${esc(placeholderM[1])}")`;
+
+    // tag:has-text("x") with implicit role → getByRole("role", { name: /x/i })
+    const tagTextM = sel.match(/^(\w+):has-text\("([^"]+)"\)$/);
+    if (tagTextM) {
+      const role = TAG_ROLE[tagTextM[1]];
+      if (role) return `getByRole("${esc(role)}", { name: /${tagTextM[2].replace(/\//g, '\\/')}/i })`;
+      return `getByText("${esc(tagTextM[2])}", { exact: false })`;
+    }
+
+    return null;
+  }
+
+  /**
+   * Convert a selector to a Playwright Python get_by_* locator expression.
+   * Returns a string like `get_by_test_id("x")` (without leading `page.`) or null.
+   * @param {string} sel
+   * @returns {string|null}
+   */
+  function toPlaywrightLocatorPY(sel) {
+    if (!sel) return null;
+
+    const testidM = sel.match(/\[data-testid="([^"]+)"\]/);
+    if (testidM) return `get_by_test_id("${escPy(testidM[1])}")`;
+
+    const dataAttrM = sel.match(/\[(data-(?:cy|qa|test|automation|e2e|id))="([^"]+)"\]/);
+    if (dataAttrM) return `locator('[${dataAttrM[1]}="${escPy(dataAttrM[2])}"]')`;
+
+    const dataLabelM = sel.match(/^\[data-label="([^"]+)"\]$/);
+    if (dataLabelM) return `get_by_label("${escPy(dataLabelM[1])}")`;
+
+    const roleAriaM = sel.match(/^(\w+)\[role="([^"]+)"\]\[aria-label="([^"]+)"\]$/);
+    if (roleAriaM) return `get_by_role("${escPy(roleAriaM[2])}", name="${escPy(roleAriaM[3])}")`;
+
+    const tagAriaM = sel.match(/^(\w+)\[aria-label="([^"]+)"\]$/);
+    if (tagAriaM) {
+      const role = TAG_ROLE[tagAriaM[1]];
+      if (role) return `get_by_role("${escPy(role)}", name="${escPy(tagAriaM[2])}")`;
+    }
+
+    const ariaLabelM = sel.match(/^\[aria-label="([^"]+)"\]$/);
+    if (ariaLabelM) return `get_by_label("${escPy(ariaLabelM[1])}")`;
+
+    const placeholderM = sel.match(/^\w+\[placeholder="([^"]+)"\]$/);
+    if (placeholderM) return `get_by_placeholder("${escPy(placeholderM[1])}")`;
+
+    const tagTextM = sel.match(/^(\w+):has-text\("([^"]+)"\)$/);
+    if (tagTextM) {
+      const role = TAG_ROLE[tagTextM[1]];
+      if (role) return `get_by_role("${escPy(role)}", name=re.compile(r"${tagTextM[2]}", re.IGNORECASE))`;
+      return `get_by_text("${escPy(tagTextM[2])}", exact=False)`;
+    }
+
+    return null;
+  }
+
+  /**
+   * Build a Playwright TS locator expression for a given selector and page variable.
+   * Falls back to page.locator("css") when no semantic conversion applies.
+   * @param {string} sel
+   * @param {string} pageVar  e.g. 'page' or 'frame'
+   * @returns {string}  e.g. 'page.getByRole("button", { name: "Submit" })'
+   */
+  function pwLocatorTS(sel, pageVar) {
+    const semantic = toPlaywrightLocatorTS(sel);
+    return semantic ? `${pageVar}.${semantic}` : `${pageVar}.locator("${esc(sel)}")`;
+  }
+
+  function pwLocatorPY(sel, pageVar) {
+    const semantic = toPlaywrightLocatorPY(sel);
+    return semantic ? `${pageVar}.${semantic}` : `${pageVar}.locator("${escPy(sel)}")`;
   }
 
   // ─── Assertion code generators ──────────────────────────────────────────────
@@ -129,11 +221,11 @@ const Compilers = (() => {
       case 'urlChanged':
         return `await expect(${pageVar}).toHaveURL("${esc(assertion.expectedUrl)}");`;
       case 'elementVisible':
-        return `await expect(${pageVar}.locator("${esc(assertion.selector)}")).toBeVisible();`;
+        return `await expect(${pwLocatorTS(assertion.selector, pageVar)}).toBeVisible();`;
       case 'elementHidden':
-        return `await expect(${pageVar}.locator("${esc(assertion.selector)}")).toBeHidden();`;
+        return `await expect(${pwLocatorTS(assertion.selector, pageVar)}).toBeHidden();`;
       case 'modalVisible':
-        return `await expect(${pageVar}.locator('[role="dialog"]')).toBeVisible();`;
+        return `await expect(${pageVar}.getByRole("dialog")).toBeVisible();`;
       case 'accessibilityWarning':
         return `// TODO: Accessibility warning — ${assertion.message}`;
       default:
@@ -146,11 +238,11 @@ const Compilers = (() => {
       case 'urlChanged':
         return `expect(${pageVar}).to_have_url("${escPy(assertion.expectedUrl)}")`;
       case 'elementVisible':
-        return `expect(${pageVar}.locator("${escPy(assertion.selector)}")).to_be_visible()`;
+        return `expect(${pwLocatorPY(assertion.selector, pageVar)}).to_be_visible()`;
       case 'elementHidden':
-        return `expect(${pageVar}.locator("${escPy(assertion.selector)}")).to_be_hidden()`;
+        return `expect(${pwLocatorPY(assertion.selector, pageVar)}).to_be_hidden()`;
       case 'modalVisible':
-        return `expect(${pageVar}.locator('[role="dialog"]')).to_be_visible()`;
+        return `expect(${pageVar}.get_by_role("dialog")).to_be_visible()`;
       case 'accessibilityWarning':
         return `# TODO: Accessibility warning — ${assertion.message}`;
       default:
@@ -200,7 +292,7 @@ const Compilers = (() => {
     let currentTabId = null;
     let currentPageVar = 'page';
     let pageVarCounter = 1;
-    const pageVars = {}; // tabId → variable name
+    const pageVars = {};
 
     lines.push(`import { test, expect } from '@playwright/test';`);
     lines.push('');
@@ -211,7 +303,6 @@ const Compilers = (() => {
       const inFrame = isInFrame(event);
       const inShadow = isShadowSelector(sel);
 
-      // ── Tab context switch ──
       if (event.tabId && event.tabId !== currentTabId) {
         if (pageVars[event.tabId]) {
           currentPageVar = pageVars[event.tabId];
@@ -224,9 +315,8 @@ const Compilers = (() => {
 
       const pv = currentPageVar;
 
-      // ── Frame locator ──
-      let framePrefix = '';
       let frameVar = pv;
+      let framePrefix = '';
       if (inFrame) {
         const chainParts = event.frameChain.map(fs => `.frameLocator("${esc(fs)}")`).join('');
         frameVar = `${pv}${chainParts}`;
@@ -235,7 +325,6 @@ const Compilers = (() => {
 
       const locatorTarget = inFrame ? 'frame' : pv;
 
-      // ── Event type ──
       switch (event.type) {
         case 'navigate':
           lines.push(`  await ${pv}.goto("${esc(event.url)}");`);
@@ -245,7 +334,7 @@ const Compilers = (() => {
           if (event.opensNewContext) {
             lines.push(`  const [newPage${pageVarCounter}] = await Promise.all([`);
             lines.push(`    context.waitForEvent('page'),`);
-            lines.push(`    ${locatorTarget}.locator("${esc(sel)}").click(),`);
+            lines.push(`    ${pwLocatorTS(sel, locatorTarget)}.click(),`);
             lines.push(`  ]);`);
             lines.push(`  const page${pageVarCounter} = newPage${pageVarCounter};`);
             const newTabId = event.newTabId || `tab_${pageVarCounter}`;
@@ -254,24 +343,24 @@ const Compilers = (() => {
           } else if (inShadow) {
             lines.push(`  await ${locatorTarget}.locator("${esc(sel)}").click(); // Shadow DOM`);
           } else if (inFrame) {
-            lines.push(`  ${framePrefix}await frame.locator("${esc(sel)}").click();`);
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.click();`);
           } else {
-            lines.push(`  await ${pv}.locator("${esc(sel)}").click();`);
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.click();`);
           }
           break;
 
         case 'fill':
           if (inFrame) {
-            lines.push(`  ${framePrefix}await frame.locator("${esc(sel)}").fill("${esc(event.value)}");`);
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.fill("${esc(event.value)}");`);
           } else {
-            lines.push(`  await ${pv}.locator("${esc(sel)}").fill("${esc(event.value)}");`);
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.fill("${esc(event.value)}");`);
           }
           break;
 
         case 'keypress': {
           const combo = playwrightKeyCombo(event);
           if (event.selector) {
-            lines.push(`  await ${pv}.locator("${esc(event.selector)}").press("${combo}");`);
+            lines.push(`  await ${pwLocatorTS(event.selector, pv)}.press("${combo}");`);
           } else {
             lines.push(`  await ${pv}.keyboard.press("${combo}");`);
           }
@@ -280,9 +369,9 @@ const Compilers = (() => {
 
         case 'hover':
           if (inFrame) {
-            lines.push(`  ${framePrefix}await frame.locator("${esc(sel)}").hover();`);
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.hover();`);
           } else {
-            lines.push(`  await ${pv}.locator("${esc(sel)}").hover();`);
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.hover();`);
           }
           break;
 
@@ -296,9 +385,9 @@ const Compilers = (() => {
 
         case 'selectOption':
           if (inFrame) {
-            lines.push(`  ${framePrefix}await frame.locator("${esc(sel)}").selectOption("${esc(event.value)}");`);
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.selectOption("${esc(event.value)}");`);
           } else {
-            lines.push(`  await ${pv}.locator("${esc(sel)}").selectOption("${esc(event.value)}");`);
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.selectOption("${esc(event.value)}");`);
           }
           break;
 
@@ -308,7 +397,7 @@ const Compilers = (() => {
 
         case 'fileUpload':
           lines.push(`  // TODO: Replace 'path/to/file' with the actual file path`);
-          lines.push(`  await ${pv}.locator("${esc(sel)}").setInputFiles('path/to/file');`);
+          lines.push(`  await ${pwLocatorTS(sel, pv)}.setInputFiles('path/to/file');`);
           break;
 
         case 'closeContext':
@@ -321,7 +410,6 @@ const Compilers = (() => {
           lines.push(`  // Unknown event type: ${event.type}`);
       }
 
-      // Emit accepted assertions tied to this event
       const eventAssertions = acceptedAssertions.filter(a => a.afterEventId === event.id);
       for (const assertion of eventAssertions) {
         lines.push(`  ${assertionToPlaywrightTS(assertion, pv)}`);
@@ -342,7 +430,13 @@ const Compilers = (() => {
     let pageVarCounter = 1;
     const pageVars = {};
 
-    lines.push(`import re`);
+    // re is only needed when getByRole with re.compile is used
+    const needsRe = events.some(e => {
+      const sel = e.selector || '';
+      return sel.includes(':has-text(');
+    });
+
+    if (needsRe) lines.push(`import re`);
     lines.push(`from playwright.sync_api import Page, expect`);
     lines.push('');
     lines.push(`def test_recorded_session(page: Page) -> None:`);
@@ -376,24 +470,24 @@ const Compilers = (() => {
         case 'click':
           if (event.opensNewContext) {
             lines.push(`    with page.context.expect_page() as new_page_info:`);
-            lines.push(`        ${frameRef}.locator("${escPy(sel)}").click()`);
+            lines.push(`        ${pwLocatorPY(sel, frameRef)}.click()`);
             lines.push(`    page${pageVarCounter} = new_page_info.value`);
             const newTabId = event.newTabId || `tab_${pageVarCounter}`;
             pageVars[newTabId] = `page${pageVarCounter}`;
             pageVarCounter++;
           } else {
-            lines.push(`    ${frameRef}.locator("${escPy(sel)}").click()`);
+            lines.push(`    ${pwLocatorPY(sel, frameRef)}.click()`);
           }
           break;
 
         case 'fill':
-          lines.push(`    ${frameRef}.locator("${escPy(sel)}").fill("${escPy(event.value)}")`);
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.fill("${escPy(event.value)}")`);
           break;
 
         case 'keypress': {
           const combo = playwrightKeyCombo(event);
           if (event.selector) {
-            lines.push(`    ${pv}.locator("${escPy(event.selector)}").press("${combo}")`);
+            lines.push(`    ${pwLocatorPY(event.selector, pv)}.press("${combo}")`);
           } else {
             lines.push(`    ${pv}.keyboard.press("${combo}")`);
           }
@@ -401,7 +495,7 @@ const Compilers = (() => {
         }
 
         case 'hover':
-          lines.push(`    ${frameRef}.locator("${escPy(sel)}").hover()`);
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.hover()`);
           break;
 
         case 'scroll':
@@ -413,7 +507,7 @@ const Compilers = (() => {
           break;
 
         case 'selectOption':
-          lines.push(`    ${frameRef}.locator("${escPy(sel)}").select_option("${escPy(event.value)}")`);
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.select_option("${escPy(event.value)}")`);
           break;
 
         case 'dragAndDrop':
@@ -422,7 +516,7 @@ const Compilers = (() => {
 
         case 'fileUpload':
           lines.push(`    # TODO: Replace 'path/to/file' with the actual file path`);
-          lines.push(`    ${pv}.locator("${escPy(sel)}").set_input_files('path/to/file')`);
+          lines.push(`    ${pwLocatorPY(sel, pv)}.set_input_files('path/to/file')`);
           break;
 
         case 'closeContext':
@@ -458,7 +552,6 @@ const Compilers = (() => {
       const inFrame = isInFrame(event);
       const inShadow = isShadowSelector(event.selector || '');
 
-      // Frame wrapper helper
       const wrapInFrame = (innerCode) => {
         if (!inFrame) return innerCode;
         const outerSel = event.frameChain[0];
@@ -576,7 +669,6 @@ const Compilers = (() => {
       const inFrame = isInFrame(event);
       const inShadow = isShadowSelector(sel);
 
-      // Switch to frame if needed
       if (inFrame && !insideFrame) {
         const frameSel = event.frameChain[0];
         lines.push(`    await driver.switchTo().frame(driver.findElement(${seleniumBy(frameSel)}));`);
@@ -586,6 +678,10 @@ const Compilers = (() => {
         insideFrame = false;
       }
 
+      // For Selenium, [data-label="..."] candidates are not directly usable —
+      // fall back to CSS selector or id/name if available
+      const seleniumSel = sel.startsWith('[data-label=') ? (event.fallbackSelector || sel) : sel;
+
       switch (event.type) {
         case 'navigate':
           lines.push(`    await driver.get("${esc(event.url)}");`);
@@ -594,7 +690,7 @@ const Compilers = (() => {
         case 'click':
           if (event.opensNewContext) {
             lines.push(`    const handlesBefore = await driver.getAllWindowHandles();`);
-            lines.push(`    await driver.findElement(${seleniumBy(sel)}).click();`);
+            lines.push(`    await driver.findElement(${seleniumBy(seleniumSel)}).click();`);
             lines.push(`    await driver.wait(async () => (await driver.getAllWindowHandles()).length > handlesBefore.length, 5000);`);
             lines.push(`    const handlesAfter = await driver.getAllWindowHandles();`);
             lines.push(`    const newHandle = handlesAfter.find(h => !handlesBefore.includes(h));`);
@@ -604,19 +700,19 @@ const Compilers = (() => {
             lines.push(`    // Shadow DOM — using executeScript`);
             lines.push(`    await driver.executeScript(\`arguments[0].shadowRoot.querySelector('${escPy(parts[parts.length - 1])}').click()\`, await driver.findElement(${seleniumBy(parts[0])}));`);
           } else {
-            lines.push(`    await driver.findElement(${seleniumBy(sel)}).click();`);
+            lines.push(`    await driver.findElement(${seleniumBy(seleniumSel)}).click();`);
           }
           break;
 
         case 'fill':
-          lines.push(`    await driver.findElement(${seleniumBy(sel)}).clear();`);
-          lines.push(`    await driver.findElement(${seleniumBy(sel)}).sendKeys("${esc(event.value)}");`);
+          lines.push(`    await driver.findElement(${seleniumBy(seleniumSel)}).clear();`);
+          lines.push(`    await driver.findElement(${seleniumBy(seleniumSel)}).sendKeys("${esc(event.value)}");`);
           break;
 
         case 'keypress': {
           const key = formatKey(event.key, 'selenium');
           if (event.selector) {
-            lines.push(`    await driver.findElement(${seleniumBy(event.selector)}).sendKeys(${key});`);
+            lines.push(`    await driver.findElement(${seleniumBy(seleniumSel)}).sendKeys(${key});`);
           } else {
             lines.push(`    await driver.actions().sendKeys(${key}).perform();`);
           }
@@ -624,7 +720,7 @@ const Compilers = (() => {
         }
 
         case 'hover':
-          lines.push(`    await driver.actions().moveToElement(driver.findElement(${seleniumBy(sel)})).perform();`);
+          lines.push(`    await driver.actions().moveToElement(driver.findElement(${seleniumBy(seleniumSel)})).perform();`);
           break;
 
         case 'scroll':
@@ -636,7 +732,7 @@ const Compilers = (() => {
           break;
 
         case 'selectOption': {
-          lines.push(`    const selectEl = await driver.findElement(${seleniumBy(sel)});`);
+          lines.push(`    const selectEl = await driver.findElement(${seleniumBy(seleniumSel)});`);
           lines.push(`    const select = new Select(selectEl);`);
           lines.push(`    await select.selectByValue("${esc(event.value)}");`);
           break;
@@ -651,7 +747,7 @@ const Compilers = (() => {
 
         case 'fileUpload':
           lines.push(`    // TODO: Replace 'path/to/file' with the actual file path`);
-          lines.push(`    await driver.findElement(${seleniumBy(sel)}).sendKeys('path/to/file');`);
+          lines.push(`    await driver.findElement(${seleniumBy(seleniumSel)}).sendKeys('path/to/file');`);
           break;
 
         case 'closeContext':
@@ -684,11 +780,6 @@ const Compilers = (() => {
 
   // ─── Page Object Model generator ────────────────────────────────────────────
 
-  /**
-   * Group events by URL origin (hostname).
-   * @param {object[]} events
-   * @returns {Map<string, object[]>}
-   */
   function groupByPage(events) {
     const map = new Map();
     for (const event of events) {
@@ -705,11 +796,6 @@ const Compilers = (() => {
     return map;
   }
 
-  /**
-   * Generate Page Object Model classes for Playwright TypeScript.
-   * @param {object} state
-   * @returns {Map<string, string>} filename → code
-   */
   function generatePageObjectsPlaywrightTS(state) {
     const { events, suggestedAssertions } = state;
     const pages = groupByPage(events);
@@ -739,12 +825,14 @@ const Compilers = (() => {
       lines.push(`  constructor(page: Page) {`);
       lines.push(`    this.page = page;`);
       for (const sel of selectors) {
-        lines.push(`    this.${propNames[sel]} = page.locator("${esc(sel)}");`);
+        // Use semantic locator in POM constructor when available
+        const semantic = toPlaywrightLocatorTS(sel);
+        const locatorExpr = semantic ? `page.${semantic}` : `page.locator("${esc(sel)}")`;
+        lines.push(`    this.${propNames[sel]} = ${locatorExpr};`);
       }
       lines.push(`  }`);
       lines.push('');
 
-      // Generate action methods per event
       const methodsSeen = new Set();
       for (const ev of pageEvents) {
         const methodName = eventToMethodName(ev);
@@ -784,11 +872,6 @@ const Compilers = (() => {
     return files;
   }
 
-  /**
-   * Convert a CSS selector to a camelCase property name.
-   * @param {string} sel
-   * @returns {string}
-   */
   function selectorToPropName(sel) {
     const raw = sel
       .replace(/[^a-zA-Z0-9\s]/g, ' ')
@@ -799,11 +882,6 @@ const Compilers = (() => {
     return raw || 'element';
   }
 
-  /**
-   * Convert an event to a camelCase method name.
-   * @param {object} ev
-   * @returns {string}
-   */
   function eventToMethodName(ev) {
     const base = ev.type || 'action';
     const sel = ev.selector ? selectorToPropName(ev.selector) : '';
@@ -814,13 +892,6 @@ const Compilers = (() => {
   // ─── Public API ─────────────────────────────────────────────────────────────
 
   return {
-    /**
-     * Compile recorded events into a test script.
-     * @param {'playwright-ts'|'playwright-python'|'cypress'|'selenium'} framework
-     * @param {object} state - The full recorder state.
-     * @param {{pageObjectModel?: boolean, includeA11y?: boolean}} options
-     * @returns {string} Generated test code.
-     */
     compile(framework, state, options = {}) {
       const events = (state.events || []).slice().sort((a, b) => a.timestamp - b.timestamp);
       const assertions = state.suggestedAssertions || [];
@@ -839,12 +910,6 @@ const Compilers = (() => {
       }
     },
 
-    /**
-     * Generate Page Object Model files.
-     * @param {'playwright-ts'|'playwright-python'|'cypress'|'selenium'} framework
-     * @param {object} state
-     * @returns {Map<string, string>} filename → code
-     */
     generatePageObjects(framework, state) {
       switch (framework) {
         case 'playwright-ts':

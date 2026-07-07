@@ -48,7 +48,7 @@ Multiple selector candidates
 Each recorded action captures up to 6 alternative selectors. You can test each one against the live page, see how many elements it matches, and choose or discard them.
 
 Comprehensive event capture
-Clicks, text input (with 400ms debounce), special key presses, hover with DOM-change detection, relevant scroll, drag-and-drop, file upload, and native/custom dropdown selection.
+Clicks, text input (with 400ms debounce), special key presses, hover with DOM-change detection, relevant scroll, drag-and-drop, file upload, native/custom dropdown selection, and contenteditable rich-text fields. Single-page-app route changes (History API pushState/replaceState and hash navigation) are captured automatically.
 
 Sensitive data masking
 Password fields and inputs matching credential patterns (api_key, token, cvv…) are automatically masked. The real value is never stored.
@@ -184,6 +184,22 @@ state (recorded events, selector candidates, logs) across service worker
 restarts. No data is synced to the cloud (browser.storage.sync is not used).
 ```
 
+### `webNavigation`
+
+```
+Required to record client-side navigations in single-page applications
+(React Router, Angular Router, Vue Router). These use the History API
+(history.pushState / replaceState) and hash changes, which do NOT trigger a
+full page load. Content scripts run in an isolated world and cannot observe
+the page calling pushState, so the extension listens to
+webNavigation.onHistoryStateUpdated and onReferenceFragmentUpdated to emit the
+correct navigate step in the generated test.
+
+The listener only records a navigation while a recording session is active and
+only for tabs that are part of that session. No browsing history is read,
+stored, or transmitted outside the active recording.
+```
+
 ---
 
 ## SUBMISSION CHECKLIST
@@ -192,7 +208,7 @@ restarts. No data is synced to the cloud (browser.storage.sync is not used).
 - [ ] `dist/e2e-recorder-v2-chrome.zip` built with `build_Chrome.cmd`
 - [ ] Privacy policy HTML hosted at a public URL
 - [ ] At least 1 screenshot prepared (1280×800 px)
-- [ ] All permission justifications filled in
+- [ ] All permission justifications filled in (including `webNavigation`)
 - [ ] Short description is under 132 characters
 - [ ] Privacy practices section completed
 
@@ -230,6 +246,12 @@ recorders operate.
 
 tabs: Used solely to track new tabs opened during multi-tab recording sessions
 (e.g. OAuth pop-ups). No tab content is read.
+
+webNavigation: Used only to detect single-page-app route changes (History API
+pushState/replaceState and hash changes) so they are recorded as navigate steps.
+Content scripts cannot see the page calling pushState, so this is the only way
+to capture SPA navigation. Active only during a recording session; no history
+is read or stored.
 
 scripting: Used for the step-replay feature to validate that recorded selectors
 still match elements on the live page.

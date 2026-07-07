@@ -41,7 +41,7 @@ All recorded data (events, selectors, generated test code, extension logs) is st
 
 ## 4. Sensitive data handling
 
-If a form field is detected as a password field (`type="password"`) or its name/id matches common patterns for sensitive credentials (e.g. `cvv`, `token`, `api_key`), the extension automatically replaces the typed value with the placeholder `ENV_SECRET_PARAM` and marks the event as masked. **The actual secret value is never stored.**
+If a form field is detected as a password field (`type="password"`) or its `name`, `id`, or `aria-label` matches common patterns for sensitive credentials (`password`, `passwd`, `secret`, `token`, `api_key`, `cvv`, credit-card and SSN patterns), the extension automatically replaces the typed value with the placeholder `ENV_SECRET_PARAM` and marks the event as masked. **The actual secret value is never stored.**
 
 ---
 
@@ -52,6 +52,7 @@ If a form field is detected as a password field (`type="password"`) or its name/
 | `storage` | Store recording state in browser.storage.local |
 | `activeTab` | Read the URL of the current tab when starting a recording |
 | `tabs` | Detect when new tabs open during a multi-tab recording session |
+| `webNavigation` | Record single-page-app route changes (History API pushState/replaceState and hash navigation) that do not cause a full page load. Active only during a recording session |
 | `scripting` | Inject the content script into pages when needed |
 | `downloads` | Save generated test files to your local filesystem via the Download button |
 | `<all_urls>` | The extension must be able to record interactions on any website the user chooses to test. Without this permission the extension cannot inject the capture script. |
