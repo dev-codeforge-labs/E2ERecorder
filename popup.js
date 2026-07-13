@@ -24,6 +24,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
   const statusDot     = document.getElementById('status-dot');
   const tabBadge      = document.getElementById('tab-badge');
+  const btnThemeToggle = document.getElementById('btn-theme-toggle');
   const btnRecord     = document.getElementById('btn-record');
   const btnStop       = document.getElementById('btn-stop');
   const btnAssertion  = document.getElementById('btn-assertion');
@@ -55,9 +56,45 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   let suppressNextStateRender = false; // Set before local-only mutations to avoid full re-render
   let replayResults   = new Map(); // eventId → { status, error } — persists across renders
 
+  // ─── Theme (light/dark) ────────────────────────────────────────────────────
+
+  const THEME_STORAGE_KEY = 'e2eRecorderTheme';
+
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    if (btnThemeToggle) btnThemeToggle.textContent = theme === 'light' ? '☀' : '🌙';
+  }
+
+  async function initTheme() {
+    let theme = 'dark';
+    try {
+      const result = await browser.storage.local.get(THEME_STORAGE_KEY);
+      if (result[THEME_STORAGE_KEY] === 'light' || result[THEME_STORAGE_KEY] === 'dark') {
+        theme = result[THEME_STORAGE_KEY];
+      }
+    } catch {
+      /* ignore — default to dark */
+    }
+    applyTheme(theme);
+
+    if (btnThemeToggle) {
+      btnThemeToggle.addEventListener('click', async () => {
+        const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+        applyTheme(next);
+        try {
+          await browser.storage.local.set({ [THEME_STORAGE_KEY]: next });
+        } catch {
+          /* ignore — theme just won't persist */
+        }
+      });
+    }
+  }
+
   // ─── Initialisation ────────────────────────────────────────────────────────
 
   async function init() {
+    await initTheme();
+
     const resp = await sendMsg({ type: 'GET_STATE' });
     if (resp && resp.state) {
       recorderState = resp.state;
@@ -221,7 +258,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
    */
   function buildEventRow(event, index) {
     const row = document.createElement('div');
-    row.className = 'event-row';
+    row.className = event.disabled ? 'event-row event-row--disabled' : 'event-row';
     row.dataset.eventId = event.id;
     row.dataset.index = index;
     row.draggable = true;
@@ -240,7 +277,9 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // ── Health dot ──
     const healthDot = document.createElement('span');
     healthDot.className = 'health-dot';
-    if (event.selector) {
+    if (event.disabled) {
+      healthDot.classList.add('neutral');
+    } else if (event.selector) {
       const { score } = SelectorEngine_getScoreSafe(event.selector);
       healthDot.classList.add(score >= 70 ? 'green' : score >= 40 ? 'amber' : 'red');
       healthDot.title = `Score: ${score}`;
@@ -281,6 +320,26 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       }
     });
 
+    // ── Disable / restore buttons (soft-delete: kept in state, skipped in
+    //    replay and excluded from generated code) — mutually exclusive ──
+    const disableBtn = document.createElement('button');
+    disableBtn.className = 'btn-disable';
+    disableBtn.innerHTML = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><line x1="3.5" y1="12.5" x2="12.5" y2="3.5" stroke="currentColor" stroke-width="1.6"/></svg>';
+    disableBtn.title = 'Disable this action (ignored in replay and exported code)';
+    disableBtn.style.display = event.disabled ? 'none' : '';
+    disableBtn.addEventListener('click', () => {
+      sendMsg({ type: 'TOGGLE_EVENT_DISABLED', eventId: event.id });
+    });
+
+    const restoreBtn = document.createElement('button');
+    restoreBtn.className = 'btn-restore';
+    restoreBtn.textContent = '↻';
+    restoreBtn.title = 'Restore this action';
+    restoreBtn.style.display = event.disabled ? '' : 'none';
+    restoreBtn.addEventListener('click', () => {
+      sendMsg({ type: 'TOGGLE_EVENT_DISABLED', eventId: event.id });
+    });
+
     // ── Delete button ──
     const delBtn = document.createElement('button');
     delBtn.className = 'btn-delete';
@@ -296,6 +355,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     row.appendChild(selectorEl);
     row.appendChild(valueEl);
     row.appendChild(candBtn);
+    row.appendChild(disableBtn);
+    row.appendChild(restoreBtn);
     row.appendChild(delBtn);
 
     // ── Drag and drop for reordering ──
@@ -440,7 +501,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
    */
   function buildAssertionCard(assertion) {
     const card = document.createElement('div');
-    card.className = `assertion-card ${assertionStatusClass(assertion.accepted)}`;
+    card.className = `assertion-card ${assertionStatusClass(assertion.accepted)}${assertion.disabled ? ' assertion-card--disabled' : ''}`;
     card.dataset.assertionId = assertion.id;
 
     const typeBadge = document.createElement('span');

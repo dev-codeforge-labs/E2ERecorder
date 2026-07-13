@@ -32,6 +32,24 @@
   --popup-width:   400px;
 }
 
+/* ── Light theme overrides ────────────────────────────────────────────────── */
+:root[data-theme="light"] {
+  --bg-base:       #f8fafc;
+  --bg-surface:    #ffffff;
+  --bg-elevated:   #f1f5f9;
+  --bg-hover:      #e2e8f0;
+  --border:        #cbd5e1;
+  --border-focus:  #7c3aed;
+
+  --text-primary:  #1e293b;
+  --text-muted:    #475569;
+  --text-dim:      #94a3b8;
+
+  --accent:        #7c3aed;
+  --accent-hover:  #6d28d9;
+  --accent-light:  #6d28d9;
+}
+
 html {
   width: var(--popup-width);
   min-width: var(--popup-width);
@@ -64,6 +82,29 @@ body {
   align-items: center;
   gap: 8px;
 }
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.btn-theme-toggle:hover { background: var(--bg-hover); color: var(--text-primary); }
 
 .header-title {
   font-size: 15px;
@@ -232,7 +273,7 @@ body {
 
 /* ── Inline event form ───────────────────────────────────────────────────────── */
 .insert-form {
-  background: #16163a;
+  background: var(--bg-elevated);
   border: 1px solid var(--accent);
   border-radius: var(--radius-md);
   margin: 2px 0 4px 0;
@@ -453,6 +494,7 @@ body {
 .health-dot.green  { background: var(--green); }
 .health-dot.amber  { background: var(--amber); }
 .health-dot.red    { background: var(--red); }
+.health-dot.neutral { background: var(--text-dim); }
 
 /* ── Event value ─────────────────────────────────────────────────────────────── */
 .event-value {
@@ -480,6 +522,55 @@ body {
   transition: color 0.15s, background 0.15s;
 }
 .btn-delete:hover { color: var(--red); background: #ef444422; }
+
+/* ── Disable / restore buttons ───────────────────────────────────────────────── */
+.btn-disable,
+.btn-restore {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elevated);
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 3px;
+  font-size: 13px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  line-height: 1;
+  transition: color 0.15s, background 0.15s;
+}
+.btn-disable svg { display: block; }
+.btn-disable:hover { color: var(--amber); background: #f59e0b22; }
+.btn-restore:hover { color: var(--green); background: #22c55e22; }
+
+/* ── Disabled event row (soft-delete: kept for replay/export purposes but
+   ignored) ───────────────────────────────────────────────────────────────── */
+/* Dim everything except the restore/delete controls — opacity on the row
+   itself would also fade its own action buttons, making the row look
+   entirely inert and hiding the fact that ↻ is still fully clickable. */
+.event-row--disabled > *:not(.btn-restore):not(.btn-delete) {
+  opacity: 0.45;
+}
+.event-row--disabled .event-selector,
+.event-row--disabled .event-value {
+  text-decoration: line-through;
+}
+.event-row--disabled .btn-restore {
+  color: var(--green);
+  background: #22c55e22;
+}
+.event-row--disabled .btn-restore:hover {
+  background: #22c55e33;
+}
+
+/* ── Disabled assertion card (cascaded from its disabled event) ─────────────── */
+.assertion-card--disabled {
+  opacity: 0.45;
+}
+.assertion-card--disabled .assertion-details {
+  text-decoration: line-through;
+}
 
 /* ── Parameterization hint ───────────────────────────────────────────────────── */
 .param-hint {
@@ -698,7 +789,7 @@ body {
 
 /* ── Candidates panel ────────────────────────────────────────────────────────── */
 .candidates-panel {
-  background: #13132a;
+  background: var(--bg-elevated);
   border: 1px solid var(--accent);
   border-top: none;
   border-radius: 0 0 var(--radius-md) var(--radius-md);

@@ -49,6 +49,33 @@ function withState(mutator) {
   return task;
 }
 
+// ─── Disabled-event cascade ────────────────────────────────────────────────────
+//
+// Disabling an event is a soft-delete: it is kept in state.events but skipped
+// during replay and excluded from generated code. Two kinds of dependents must
+// follow the same disabled value so the exported test stays internally
+// consistent:
+//   1. Assertions suggested right after this event (afterEventId === event.id).
+//   2. If this event is a click that opened a new tab/popup (opensNewContext),
+//      every event recorded inside that tab — recursively, since one of those
+//      events could itself have opened another popup.
+
+function setEventDisabledCascade(state, event, disabled) {
+  event.disabled = disabled;
+
+  for (const assertion of state.suggestedAssertions) {
+    if (assertion.afterEventId === event.id) assertion.disabled = disabled;
+  }
+
+  if (event.opensNewContext && event.newTabId != null) {
+    for (const child of state.events) {
+      if (child.tabId === event.newTabId && child.id !== event.id) {
+        setEventDisabledCascade(state, child, disabled);
+      }
+    }
+  }
+}
+
 // ─── Internal logger ──────────────────────────────────────────────────────────
 
 async function appendLog(level, source, msg) {
@@ -209,6 +236,20 @@ async function handleMessage(message, sender) {
     case 'GET_STATE': {
       const state = await StateStore.get();
       return { ok: true, state };
+    }
+
+    // ── Toggle disabled (soft-delete) state for an event, cascading to its
+    //    linked assertions and, if it opened a popup/tab, to every event that
+    //    happened inside that tab (and their own linked assertions/children). ──
+    case 'TOGGLE_EVENT_DISABLED': {
+      const { state } = await withState((s) => {
+        const ev = s.events.find(e => e.id === message.eventId);
+        if (!ev) return;
+        const target = !ev.disabled;
+        setEventDisabledCascade(s, ev, target);
+      });
+      await broadcast({ type: 'STATE_UPDATED', state });
+      return { ok: true };
     }
 
     // ── Delete an event by id ──
@@ -372,6 +413,10 @@ async function handleMessage(message, sender) {
       // Run steps asynchronously so we return immediately and let the popup keep listening
       (async () => {
         for (const event of state.events) {
+          if (event.disabled) {
+            sendProgress(event.id, 'skip');
+            continue;
+          }
           sendProgress(event.id, 'running');
 
           try {
