@@ -1,6 +1,6 @@
 # E2E Recorder v2 — Technical Specification
 
-**Version:** 2.0.1  
+**Version:** 2.0.2  
 **Platforms:** Firefox 109+ (MV3, classic background scripts) · Chrome/Edge 88+ (MV3, service worker)  
 **Language:** JavaScript ES2020+ (no transpilation, no bundler, no external runtime dependencies)  
 **Last updated:** July 2026

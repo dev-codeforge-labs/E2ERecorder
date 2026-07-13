@@ -1,6 +1,6 @@
 # E2E Recorder v2 — Privacy Policy
 
-**Last updated: July 2026 | Version 2.0.1**
+**Last updated: July 2026 | Version 2.0.2**
 
 > **100% Local** — E2E Recorder v2 does **not** collect, transmit, sell, or share any personal data or browsing information with any third party. All data processed by this extension stays exclusively on your device.
 
