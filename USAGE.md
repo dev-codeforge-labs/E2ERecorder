@@ -1,6 +1,6 @@
 # E2E Recorder v2 — User Guide
 
-**Version 2.0.1 · Works on Firefox 109+ and Chrome/Edge 88+**
+**Version 2.0.2 · Works on Firefox 109+ and Chrome/Edge 88+**
 
 E2E Recorder v2 captures your browser interactions and converts them into production-ready automated test scripts for **Playwright**, **Cypress**, and **Selenium** — no AI, no cloud, no external dependencies.
 
@@ -15,14 +15,16 @@ E2E Recorder v2 captures your browser interactions and converts them into produc
 5. [Selectors and the Traffic-Light Overlay](#5-selectors-and-the-traffic-light-overlay)
 6. [Editing Your Recording](#6-editing-your-recording)
 7. [Selector Candidates](#7-selector-candidates)
-8. [Assertions](#8-assertions)
-9. [Step Replay](#9-step-replay)
-10. [Exporting Test Code](#10-exporting-test-code)
-11. [Multi-Tab Recording](#11-multi-tab-recording)
-12. [The Logs Panel](#12-the-logs-panel)
-13. [Supported Events](#13-supported-events)
-14. [Keyboard Shortcuts](#14-keyboard-shortcuts)
-15. [Known Limitations](#15-known-limitations)
+8. [Disabling Events (Soft-Delete)](#8-disabling-events-soft-delete)
+9. [Assertions](#9-assertions)
+10. [Step Replay](#10-step-replay)
+11. [Exporting Test Code](#11-exporting-test-code)
+12. [Multi-Tab Recording](#12-multi-tab-recording)
+13. [Theme Toggle (Light/Dark)](#13-theme-toggle-lightdark)
+14. [The Logs Panel](#14-the-logs-panel)
+15. [Supported Events](#15-supported-events)
+16. [Keyboard Shortcuts](#16-keyboard-shortcuts)
+17. [Known Limitations](#17-known-limitations)
 
 ---
 
@@ -75,6 +77,7 @@ The popup has two main panels accessible via the tab bar at the top:
 |---|---|
 | Status dot | Grey = idle · Red pulsing = recording · Different color = assertion mode |
 | Tab counter | Shows how many browser tabs are part of the current session |
+| **Theme toggle** | Click **🌙** (dark mode) or **☀** (light mode) to switch themes. Your preference is saved. |
 | Status text | Human-readable description of the current state |
 | Event count | Total number of recorded steps |
 
@@ -158,10 +161,28 @@ After stopping, the event list shows all recorded steps. Each row displays:
 - The **selector** or URL
 - The **value** (for fill, keypress, selectOption)
 - A **⚙ N** button if alternative selector candidates are available
+- A **🚫 disable** or **↻ restore** button
 - A **🗑 delete** button
 
+### Disable or restore a step (soft-delete)
+
+Sometimes you want to temporarily skip a step during replay or exclude it from the generated test code, but you may need it later for reference.
+
+- Click the **🚫** button on any row to disable it. The row becomes faded and struck-through.
+- Click the **↻** button on a disabled row to restore it.
+
+**What happens when you disable a step:**
+- The step is **skipped** during replay (shown with a `–` indicator).
+- The step is **excluded** from generated test code (all frameworks: Playwright TS/PY, Cypress, Selenium).
+- Any assertions linked to that step are also disabled automatically.
+- If the step is a click that opened a new tab/popup, all steps recorded within that tab are also disabled (preventing orphaned code that refers to unopened contexts).
+
+When you restore a disabled step, all its linked assertions and child-tab steps are also re-enabled.
+
+> **Disabled steps are never deleted** — they remain in your session for review and can be re-enabled at any time without loss of data.
+
 ### Delete a step
-Click the 🗑 button on any row.
+Click the 🗑 button on any row to permanently remove it.
 
 ### Reorder steps
 Drag any row by its **≡ handle** on the left to a new position.
@@ -203,6 +224,34 @@ When any event has selector candidates, the toolbar shows **⊞ Expand all** and
 
 ---
 
+## 8. Disabling Events (Soft-Delete)
+
+A disabled event is temporarily excluded from test replay and code generation, yet preserved in your session for later reference or re-enablement.
+
+### When to disable a step
+
+- You recorded a flaky click that sometimes works, sometimes doesn't — disable it during refinement without losing the recording.
+- A navigation or modal interaction is environment-specific (e.g., only appears in staging) — disable it when testing locally.
+- You want to split a long recording into two independent tests — disable non-essential steps and export.
+- You're iterating on selectors and want to skip the broken ones temporarily.
+
+### Cascading disables
+
+To keep generated test code coherent, disabling a step also disables:
+- **Linked assertions** — any checks added after that step
+- **Child-tab steps** — if the step opened a new tab (click with `target="_blank"`, OAuth pop-up), all interactions recorded in that tab
+
+When you re-enable the parent step, its children and assertions are re-enabled too.
+
+### Visual feedback
+
+| State | Appearance |
+|---|---|
+| Enabled | Normal opacity, coloured type badge, green/amber/red health dot, clickable ↻ hidden |
+| Disabled | Faded (~45% opacity), selector/value text struck-through, grey health dot, green ↻ button visible |
+
+---
+
 ## 7. Selector Candidates
 
 Every recorded click or interaction captures up to **6 alternative selectors** in addition to the primary one. To inspect them:
@@ -225,7 +274,7 @@ For each candidate you can:
 
 ---
 
-## 8. Assertions
+## 9. Assertions
 
 Assertions are checks that your test verifies after an action. E2E Recorder suggests assertions automatically and lets you add them manually.
 
@@ -252,7 +301,7 @@ Each suggestion card shows **✓ Accept** and **✕ Discard** buttons:
 
 ---
 
-## 9. Step Replay
+## 10. Step Replay
 
 The **▶ Test** button replays all recorded steps against the currently active tab to verify that your selectors still work.
 
@@ -271,7 +320,7 @@ A failing row is scrolled into view automatically and highlighted in red. Hover 
 
 ---
 
-## 10. Exporting Test Code
+## 11. Exporting Test Code
 
 The **Export** section appears at the bottom of the popup after recording stops (and at least one event exists).
 
@@ -321,7 +370,7 @@ Replace this with the actual absolute path to the file on the machine that will 
 
 ---
 
-## 11. Multi-Tab Recording
+## 12. Multi-Tab Recording
 
 E2E Recorder automatically tracks interactions that span multiple browser tabs.
 
@@ -343,7 +392,35 @@ The generated code includes the correct context-switching logic for each framewo
 
 ---
 
-## 12. The Logs Panel
+## 13. Theme Toggle (Light/Dark)
+
+E2E Recorder supports both **light** and **dark** themes to match your preference.
+
+### Switching themes
+
+Click the **🌙** or **☀** icon in the popup header (top-right corner):
+- **🌙** = currently in dark mode; click to switch to light mode
+- **☀** = currently in light mode; click to switch to dark mode
+
+Your theme preference is automatically saved and remembered the next time you open the popup.
+
+### Light mode
+
+Clean, bright interface optimized for daylight use:
+- White backgrounds
+- Dark text and borders
+- Adjusted highlight colours for readability
+
+### Dark mode
+
+Low-light interface (default):
+- Dark backgrounds
+- Light text
+- Vibrant accent colours
+
+---
+
+## 14. The Logs Panel
 
 Click the **Logs** tab in the popup to open the diagnostic log viewer. An error badge (red number) appears on the tab when new errors arrive while the Recorder panel is active.
 
@@ -367,7 +444,7 @@ Log entries show: `HH:MM:SS.mmm  [LEVEL]  [source]  message`
 
 ---
 
-## 13. Supported Events
+## 15. Supported Events
 
 | Event type | Badge label | Captured data |
 |---|---|---|
@@ -385,7 +462,7 @@ Log entries show: `HH:MM:SS.mmm  [LEVEL]  [source]  message`
 
 ---
 
-## 14. Keyboard Shortcuts
+## 16. Keyboard Shortcuts
 
 There are no global keyboard shortcuts. All controls are accessed through the extension popup.
 
@@ -398,7 +475,7 @@ Inside the **inline selector editor** (when you click a selector to edit it):
 
 ---
 
-## 15. Known Limitations
+## 17. Known Limitations
 
 | Area | Limitation | Workaround |
 |---|---|---|
