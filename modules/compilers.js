@@ -797,7 +797,8 @@ const Compilers = (() => {
   }
 
   function generatePageObjectsPlaywrightTS(state) {
-    const { events, suggestedAssertions } = state;
+    const events = (state.events || []).filter(e => !e.disabled);
+    const suggestedAssertions = (state.suggestedAssertions || []).filter(a => !a.disabled);
     const pages = groupByPage(events);
     const files = new Map();
 
@@ -893,8 +894,11 @@ const Compilers = (() => {
 
   return {
     compile(framework, state, options = {}) {
-      const events = (state.events || []).slice().sort((a, b) => a.timestamp - b.timestamp);
-      const assertions = state.suggestedAssertions || [];
+      const events = (state.events || [])
+        .filter(e => !e.disabled)
+        .slice()
+        .sort((a, b) => a.timestamp - b.timestamp);
+      const assertions = (state.suggestedAssertions || []).filter(a => !a.disabled);
 
       switch (framework) {
         case 'playwright-ts':
