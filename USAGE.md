@@ -450,6 +450,8 @@ Log entries show: `HH:MM:SS.mmm  [LEVEL]  [source]  message`
 |---|---|---|
 | `navigate` | `nav` | URL |
 | `click` | `click` | Selector + up to 6 candidates |
+| `dblclick` | `dblclick` | Selector + up to 6 candidates (records a real double-click, not two clicks) |
+| `rightclick` | `right-click` | Selector + up to 6 candidates (opens context menu; native menu is suppressed while recording) |
 | `fill` | `fill` | Selector + value (masked if sensitive) |
 | `keypress` | `key` | Selector + key name + modifier flags |
 | `hover` | `hover` | Selector (only when hover causes DOM change) |
@@ -457,8 +459,12 @@ Log entries show: `HH:MM:SS.mmm  [LEVEL]  [source]  message`
 | `dragAndDrop` | `drag` | Source selector + target selector + coordinates |
 | `fileUpload` | `file` | Selector + file name placeholder |
 | `selectOption` | `select` | Selector + selected value |
+| `check` | `check` | Selector — native checkbox/radio, or a custom `role="checkbox/switch/radio"` widget |
+| `uncheck` | `uncheck` | Selector — same as above, for the unchecked state |
 | `wait` | `wait` | Duration in ms (inserted manually) |
 | `closeContext` | `close` | Tab ID (recorded when a secondary tab closes) |
+
+> **Note:** Checkboxes and radio buttons are no longer recorded as plain `click` events — they are recorded as `check`/`uncheck` with the resulting state, which compiles to `.check()`/`.uncheck()` (Playwright, Cypress) or an idempotent `isSelected()` guard (Selenium) instead of a raw click.
 
 ---
 

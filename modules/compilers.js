@@ -65,6 +65,41 @@ const Compilers = (() => {
     return `By.CSS_SELECTOR("${esc(selector)}")`;
   }
 
+  /**
+   * Normalizes a selectOption event's captured data into a uniform list of
+   * { value, label } selections, regardless of which compiler version
+   * recorded it (older recordings only have `value`; newer ones also carry
+   * `selections` for multi-select support).
+   */
+  function selectOptionSelections(event) {
+    if (Array.isArray(event.selections) && event.selections.length > 0) return event.selections;
+    return [{ value: event.value, label: null }];
+  }
+
+  // Playwright's selectOption() accepts a value string, a { label } object,
+  // or an array of either for <select multiple> — labels are preferred
+  // since they survive across environments better than raw option values
+  // (often DB IDs that differ between fixtures).
+  function pwSelectOptionArgTS(event) {
+    const selections = selectOptionSelections(event);
+    const parts = selections.map(s => s.label ? `{ label: "${esc(s.label)}" }` : `"${esc(s.value)}"`);
+    return (event.multiple || parts.length > 1) ? `[${parts.join(', ')}]` : parts[0];
+  }
+
+  function pwSelectOptionArgPY(event) {
+    const selections = selectOptionSelections(event);
+    const parts = selections.map(s => s.label ? `{"label": "${escPy(s.label)}"}` : `"${escPy(s.value)}"`);
+    return (event.multiple || parts.length > 1) ? `[${parts.join(', ')}]` : parts[0];
+  }
+
+  // Cypress .select() matches an <option> by its value OR its visible text,
+  // so the label (when captured) is passed directly as the readable choice.
+  function cypressSelectOptionArg(event) {
+    const selections = selectOptionSelections(event);
+    const parts = selections.map(s => `"${esc(s.label || s.value)}"`);
+    return (event.multiple || parts.length > 1) ? `[${parts.join(', ')}]` : parts[0];
+  }
+
   function isShadowSelector(selector) {
     return selector.includes(' >>> ');
   }
@@ -375,6 +410,38 @@ const Compilers = (() => {
           }
           break;
 
+        case 'dblclick':
+          if (inFrame) {
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.dblclick();`);
+          } else {
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.dblclick();`);
+          }
+          break;
+
+        case 'rightclick':
+          if (inFrame) {
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.click({ button: 'right' });`);
+          } else {
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.click({ button: 'right' });`);
+          }
+          break;
+
+        case 'check':
+          if (inFrame) {
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.check();`);
+          } else {
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.check();`);
+          }
+          break;
+
+        case 'uncheck':
+          if (inFrame) {
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.uncheck();`);
+          } else {
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.uncheck();`);
+          }
+          break;
+
         case 'scroll':
           if (event.scrollableSelector) {
             lines.push(`  await ${pv}.locator("${esc(event.scrollableSelector)}").evaluate(el => el.scrollBy(${event.deltaX || 0}, ${event.deltaY || 0}));`);
@@ -383,13 +450,15 @@ const Compilers = (() => {
           }
           break;
 
-        case 'selectOption':
+        case 'selectOption': {
+          const optArg = pwSelectOptionArgTS(event);
           if (inFrame) {
-            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.selectOption("${esc(event.value)}");`);
+            lines.push(`  ${framePrefix}await ${pwLocatorTS(sel, 'frame')}.selectOption(${optArg});`);
           } else {
-            lines.push(`  await ${pwLocatorTS(sel, pv)}.selectOption("${esc(event.value)}");`);
+            lines.push(`  await ${pwLocatorTS(sel, pv)}.selectOption(${optArg});`);
           }
           break;
+        }
 
         case 'dragAndDrop':
           lines.push(`  await ${pv}.dragAndDrop("${esc(event.sourceSelector)}", "${esc(event.targetSelector)}");`);
@@ -498,6 +567,22 @@ const Compilers = (() => {
           lines.push(`    ${pwLocatorPY(sel, frameRef)}.hover()`);
           break;
 
+        case 'dblclick':
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.dblclick()`);
+          break;
+
+        case 'rightclick':
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.click(button="right")`);
+          break;
+
+        case 'check':
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.check()`);
+          break;
+
+        case 'uncheck':
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.uncheck()`);
+          break;
+
         case 'scroll':
           if (event.scrollableSelector) {
             lines.push(`    ${pv}.locator("${escPy(event.scrollableSelector)}").evaluate("el => el.scrollBy(${event.deltaX || 0}, ${event.deltaY || 0})")`);
@@ -507,7 +592,7 @@ const Compilers = (() => {
           break;
 
         case 'selectOption':
-          lines.push(`    ${pwLocatorPY(sel, frameRef)}.select_option("${escPy(event.value)}")`);
+          lines.push(`    ${pwLocatorPY(sel, frameRef)}.select_option(${pwSelectOptionArgPY(event)})`);
           break;
 
         case 'dragAndDrop':
@@ -610,6 +695,32 @@ const Compilers = (() => {
           lines.push(`    cy.get("${esc(sel)}").trigger('mouseover');`);
           break;
 
+        case 'dblclick':
+          lines.push(`    cy.get("${esc(sel)}").dblclick();`);
+          break;
+
+        case 'rightclick':
+          lines.push(`    cy.get("${esc(sel)}").rightclick();`);
+          break;
+
+        case 'check':
+          if (event.nativeInput === false) {
+            lines.push(`    // Custom checkbox/switch widget — Cypress has no built-in check() for non-native inputs`);
+            lines.push(`    cy.get("${esc(sel)}").click();`);
+          } else {
+            lines.push(`    cy.get("${esc(sel)}").check();`);
+          }
+          break;
+
+        case 'uncheck':
+          if (event.nativeInput === false) {
+            lines.push(`    // Custom checkbox/switch widget — Cypress has no built-in uncheck() for non-native inputs`);
+            lines.push(`    cy.get("${esc(sel)}").click();`);
+          } else {
+            lines.push(`    cy.get("${esc(sel)}").uncheck();`);
+          }
+          break;
+
         case 'scroll':
           if (event.scrollableSelector) {
             lines.push(`    cy.get("${esc(event.scrollableSelector)}").scrollTo(${event.deltaX || 0}, ${event.deltaY || 0});`);
@@ -619,7 +730,7 @@ const Compilers = (() => {
           break;
 
         case 'selectOption':
-          lines.push(`    cy.get("${esc(sel)}").select("${esc(event.value)}");`);
+          lines.push(`    cy.get("${esc(sel)}").select(${cypressSelectOptionArg(event)});`);
           break;
 
         case 'dragAndDrop':
@@ -723,6 +834,22 @@ const Compilers = (() => {
           lines.push(`    await driver.actions().moveToElement(driver.findElement(${seleniumBy(seleniumSel)})).perform();`);
           break;
 
+        case 'dblclick':
+          lines.push(`    await driver.actions().doubleClick(await driver.findElement(${seleniumBy(seleniumSel)})).perform();`);
+          break;
+
+        case 'rightclick':
+          lines.push(`    await driver.actions().contextClick(await driver.findElement(${seleniumBy(seleniumSel)})).perform();`);
+          break;
+
+        case 'check':
+          lines.push(`    { const el = await driver.findElement(${seleniumBy(seleniumSel)}); if (!(await el.isSelected())) await el.click(); }`);
+          break;
+
+        case 'uncheck':
+          lines.push(`    { const el = await driver.findElement(${seleniumBy(seleniumSel)}); if (await el.isSelected()) await el.click(); }`);
+          break;
+
         case 'scroll':
           if (event.scrollableSelector) {
             lines.push(`    await driver.executeScript("arguments[0].scrollBy(${event.deltaX || 0}, ${event.deltaY || 0})", await driver.findElement(${seleniumBy(event.scrollableSelector)}));`);
@@ -732,9 +859,17 @@ const Compilers = (() => {
           break;
 
         case 'selectOption': {
+          const selections = selectOptionSelections(event);
           lines.push(`    const selectEl = await driver.findElement(${seleniumBy(seleniumSel)});`);
           lines.push(`    const select = new Select(selectEl);`);
-          lines.push(`    await select.selectByValue("${esc(event.value)}");`);
+          if (event.multiple) lines.push(`    await select.deselectAll();`);
+          for (const s of selections) {
+            if (s.label) {
+              lines.push(`    await select.selectByVisibleText("${esc(s.label)}");`);
+            } else {
+              lines.push(`    await select.selectByValue("${esc(s.value)}");`);
+            }
+          }
           break;
         }
 
