@@ -1129,9 +1129,11 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
   function eventTypeClass(type) {
     const map = {
-      click: 'click', fill: 'fill', navigate: 'navigate',
+      click: 'click', dblclick: 'click', rightclick: 'click',
+      fill: 'fill', navigate: 'navigate',
       keypress: 'keypress', hover: 'hover', scroll: 'scroll',
-      selectOption: 'select', dragAndDrop: 'drag', fileUpload: 'file',
+      selectOption: 'select', check: 'select', uncheck: 'select',
+      dragAndDrop: 'drag', fileUpload: 'file',
       closeContext: 'other', wait: 'other'
     };
     return map[type] || 'other';
@@ -1139,9 +1141,11 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
   function eventTypeLabel(type) {
     const map = {
-      click: 'click', fill: 'fill', navigate: 'nav',
+      click: 'click', dblclick: 'dblclick', rightclick: 'right-click',
+      fill: 'fill', navigate: 'nav',
       keypress: 'key', hover: 'hover', scroll: 'scroll',
-      selectOption: 'select', dragAndDrop: 'drag', fileUpload: 'file',
+      selectOption: 'select', check: 'check', uncheck: 'uncheck',
+      dragAndDrop: 'drag', fileUpload: 'file',
       closeContext: 'close', wait: 'wait'
     };
     return map[type] || type;

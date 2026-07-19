@@ -16,8 +16,13 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   let isRecording = false;
   let isAssertionMode = false;
 
-  // Per-element input debounce timers. WeakMap so removed DOM nodes are not retained.
-  const inputDebounceMap = new WeakMap();
+  // Per-element input debounce timers. A plain Map (not WeakMap) so pending
+  // fills can be flushed synchronously — e.g. right before a click or Enter
+  // keypress that submits the form, so the fill event is always recorded
+  // (and ordered) ahead of the action that consumes it. Entries are always
+  // short-lived (cleared on flush or after DEBOUNCE_MS), so this does not
+  // retain removed DOM nodes in practice.
+  const inputDebounceMap = new Map();
   const DEBOUNCE_MS = 400;
 
   // Drag source element
@@ -278,6 +283,40 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     }).catch(() => {});
   }
 
+  // ─── Fill debounce (schedule + flush) ─────────────────────────────────────────
+
+  /**
+   * Debounce a fill event for `target`. Unlike a plain setTimeout, the pending
+   * emission can be flushed synchronously via flushPendingFills() — needed
+   * because a click or Enter/Tab keypress often submits the form within the
+   * 400 ms window, which would otherwise record the click *before* the fill
+   * (wrong order) or lose the fill entirely if the click navigates away.
+   */
+  function scheduleFill(target, isEditable) {
+    const pending = inputDebounceMap.get(target);
+    if (pending) clearTimeout(pending.timer);
+
+    const run = () => {
+      inputDebounceMap.delete(target);
+      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
+      const rawValue = isEditable ? (target.innerText || '') : (target.value || '');
+      const { value, masked } = maskSensitiveValue(target, rawValue);
+      sendEvent({ type: 'fill', selector, frameChain, value, masked, selectorCandidates });
+    };
+
+    const timer = setTimeout(run, DEBOUNCE_MS);
+    inputDebounceMap.set(target, { timer, run });
+  }
+
+  function flushPendingFills() {
+    if (inputDebounceMap.size === 0) return;
+    for (const { timer, run } of inputDebounceMap.values()) {
+      clearTimeout(timer);
+      run();
+    }
+    inputDebounceMap.clear();
+  }
+
   // ─── Selector helpers ────────────────────────────────────────────────────────
 
   function getBest(element) {
@@ -308,6 +347,87 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     const path = e.composedPath ? e.composedPath() : null;
     const target = (path && path.length > 0) ? path[0] : e.target;
     return (target && target.nodeType === Node.ELEMENT_NODE) ? target : null;
+  }
+
+  // Elements a click is meaningfully "on", even if the actual event target is
+  // a decorative child (an icon <svg>/<span> inside a <button>, a text node's
+  // parent inside a link). Recording the child's selector instead of this
+  // ancestor produces fragile, semantically wrong locators — frameworks expect
+  // the button/link itself, which is also far more likely to carry a stable
+  // aria-label, name, or accessible text than its inner decoration.
+  const INTERACTIVE_SELECTOR =
+    'button, a[href], input, select, textarea, summary, ' +
+    '[role="button"], [role="link"], [role="menuitem"], [role="tab"], ' +
+    '[role="checkbox"], [role="radio"], [role="switch"], ' +
+    '[onclick], [tabindex]:not([tabindex="-1"])';
+
+  /**
+   * Escalate to the nearest interactive ancestor of `target` (inclusive),
+   * without crossing shadow-DOM boundaries. Falls back to `target` itself
+   * when no interactive ancestor exists (e.g. a plain <div> click handler
+   * added via addEventListener rather than an intrinsic role/tag).
+   */
+  function resolveInteractiveTarget(target) {
+    if (!target || !target.closest) return target;
+    return target.closest(INTERACTIVE_SELECTOR) || target;
+  }
+
+  /**
+   * True for native checkbox/radio inputs. These are recorded via the
+   * 'change' listener instead of 'click' — the browser applies a checkbox's
+   * default action (toggling .checked) *after* the click event finishes
+   * dispatching, so a capture-phase click listener always sees the stale,
+   * pre-toggle value. 'change' fires once the new value has settled.
+   */
+  function isNativeCheckableInput(el) {
+    if (!el || el.tagName !== 'INPUT') return false;
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    return type === 'checkbox' || type === 'radio';
+  }
+
+  /**
+   * Returns the ARIA role for custom (non-native-input) checkable widgets
+   * — e.g. a <div role="switch"> toggled entirely by app JS — or null.
+   * Unlike native inputs there is no 'change' event to lean on, so the
+   * caller must defer reading aria-checked until after the click's bubble
+   * phase (where the widget's own handler updates the attribute) settles.
+   */
+  function getAriaCheckableRole(el) {
+    if (!el || isNativeCheckableInput(el)) return null;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    return (role === 'checkbox' || role === 'switch' || role === 'radio') ? role : null;
+  }
+
+  // Roles that plausibly identify a tooltip/dropdown/popover reacting to hover.
+  const HOVER_REACTIVE_ROLES = new Set(['tooltip', 'menu', 'listbox', 'dialog', 'alert', 'alertdialog']);
+
+  /**
+   * Decides whether a DOM node added/removed during the hover dwell window is
+   * actually a reaction to hovering `target`, as opposed to unrelated page
+   * churn (ad rotators, ticker banners, chat widgets, animations elsewhere on
+   * the page) that happens to run on the same timer. A node counts if it
+   * carries a tooltip/menu-ish role, or if it renders close enough to the
+   * hovered element to plausibly be anchored to it.
+   */
+  function isHoverReactiveNode(node, targetRect) {
+    if (isOwnUINode(node)) return false;
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return !!(node.textContent && node.textContent.trim());
+    }
+    const role = (node.getAttribute('role') || '').toLowerCase();
+    if (HOVER_REACTIVE_ROLES.has(role)) return true;
+    if (!targetRect) return true; // no baseline to compare against — be permissive
+
+    const rect = node.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return true; // not laid out yet; don't discard
+
+    const PROXIMITY_PX = 250;
+    const farAway =
+      rect.right  < targetRect.left  - PROXIMITY_PX ||
+      rect.left   > targetRect.right + PROXIMITY_PX ||
+      rect.bottom < targetRect.top   - PROXIMITY_PX ||
+      rect.top    > targetRect.bottom + PROXIMITY_PX;
+    return !farAway;
   }
 
   function isOwnUINode(el) {
@@ -459,32 +579,101 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // per-shadow-root listeners are needed (and no duplicate events).
     document.addEventListener('click', (e) => {
       if (!isRecording) return;
-      const target = resolveTarget(e);
-      if (!target || isOwnUINode(target)) return;
+      // Ignore synthetic clicks dispatched by page scripts (form-validation
+      // libraries, frameworks re-firing events for internal bookkeeping…).
+      // A real user action always produces a trusted event; recording
+      // untrusted ones creates phantom steps with no matching user intent.
+      if (!e.isTrusted) return;
+      const rawTarget = resolveTarget(e);
+      if (!rawTarget || isOwnUINode(rawTarget)) return;
 
       if (e.altKey) {
         e.preventDefault();
         e.stopPropagation();
-        showSelectorPicker(target, e.clientX + 10, e.clientY + 10);
+        showSelectorPicker(rawTarget, e.clientX + 10, e.clientY + 10);
         return;
       }
 
       if (isAssertionMode) {
         e.preventDefault();
         e.stopPropagation();
-        const { selector } = getBest(target);
+        const { selector } = getBest(rawTarget);
         sendAssertion({
           type: 'elementVisible',
           afterEventId: null, // Linked to the last event in background
           selector,
-          description: target.innerText ? target.innerText.trim().substring(0, 80) : ''
+          description: rawTarget.innerText ? rawTarget.innerText.trim().substring(0, 80) : ''
         });
         return;
       }
 
+      // Part of a double/triple-click sequence (native click.detail counts
+      // same-target clicks within the OS/browser multi-click window). The
+      // upcoming 'dblclick' listener records the semantic action instead —
+      // recording this click too would replay as click() + dblclick() on
+      // widgets that specifically distinguish the two (e.g. double-click-to-
+      // rename patterns firing only on the real 'dblclick' event).
+      if (e.detail >= 2) return;
+
+      // A click often submits a form filled within the last 400ms — flush
+      // any pending fill first so it is recorded (and ordered) before this
+      // click, instead of arriving late or being lost if the click navigates.
+      flushPendingFills();
+
       removePicker();
+      // Escalate to the real interactive ancestor (e.g. an icon <span> inside
+      // a <button> should record the button, not the decorative child).
+      const target = resolveInteractiveTarget(rawTarget);
+
+      // Native checkbox/radio: handled by the 'change' listener below, which
+      // reliably reflects the settled (post-toggle) state.
+      if (isNativeCheckableInput(target)) return;
+
+      // Custom ARIA checkbox/switch/radio: no native 'change' event fires.
+      // The widget's own click handler (bubble phase, runs after this
+      // capture-phase listener) is what updates aria-checked — defer to the
+      // next tick so we read the value after it has settled.
+      const ariaRole = getAriaCheckableRole(target);
+      if (ariaRole) {
+        setTimeout(() => {
+          const checked = target.getAttribute('aria-checked') === 'true';
+          const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
+          sendEvent({ type: checked ? 'check' : 'uncheck', selector, frameChain, selectorCandidates, nativeInput: false });
+        }, 0);
+        return;
+      }
+
       const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
       sendEvent({ type: 'click', selector, frameChain, selectorCandidates });
+    }, { capture: true });
+
+    // ── Double click ───────────────────────────────────────────────────────────
+    document.addEventListener('dblclick', (e) => {
+      if (!isRecording) return;
+      if (!e.isTrusted) return;
+      const rawTarget = resolveTarget(e);
+      if (!rawTarget || isOwnUINode(rawTarget)) return;
+
+      flushPendingFills();
+      const target = resolveInteractiveTarget(rawTarget);
+      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
+      sendEvent({ type: 'dblclick', selector, frameChain, selectorCandidates });
+    }, { capture: true });
+
+    // ── Right click (context menu) ──────────────────────────────────────────────
+    // preventDefault() suppresses the native context menu while recording —
+    // otherwise it would pop up and interrupt every recorded right-click.
+    document.addEventListener('contextmenu', (e) => {
+      if (!isRecording) return;
+      if (!e.isTrusted) return;
+      const rawTarget = resolveTarget(e);
+      if (!rawTarget || isOwnUINode(rawTarget)) return;
+
+      e.preventDefault();
+      flushPendingFills();
+      const target = resolveInteractiveTarget(rawTarget);
+      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
+      sendEvent({ type: 'rightclick', selector, frameChain, selectorCandidates });
     }, { capture: true });
 
     // ── Keydown (Escape closes picker; captures special keys) ──────────────────
@@ -493,6 +682,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') { removePicker(); }
       if (!isRecording) return;
+      if (!e.isTrusted) return;
 
       const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
       if (!SPECIAL_KEYS.has(e.key) && !hasModifier) return;
@@ -502,6 +692,11 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
       const target = resolveTarget(e);
       const { selector, frameChain } = target ? getBest(target) : { selector: null, frameChain: [] };
+
+      // Enter/Tab frequently submit or move off the field being filled —
+      // flush first so the fill is recorded ahead of (not after, not lost
+      // behind) this keypress.
+      flushPendingFills();
 
       sendEvent({
         type: 'keypress',
@@ -518,6 +713,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // ── Input / change with debounce ───────────────────────────────────────────
     document.addEventListener('input', (e) => {
       if (!isRecording) return;
+      if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target) return;
       const tag = target.tagName.toLowerCase();
@@ -526,29 +722,57 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       const isEditable = target.isContentEditable;
       if (!isEditable && tag !== 'input' && tag !== 'textarea') return;
 
-      if (inputDebounceMap.has(target)) clearTimeout(inputDebounceMap.get(target));
-      const timer = setTimeout(() => {
-        inputDebounceMap.delete(target);
-        const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-        const rawValue = isEditable ? (target.innerText || '') : (target.value || '');
-        const { value, masked } = maskSensitiveValue(target, rawValue);
-        sendEvent({ type: 'fill', selector, frameChain, value, masked, selectorCandidates });
-      }, DEBOUNCE_MS);
-      inputDebounceMap.set(target, timer);
+      scheduleFill(target, isEditable);
     }, { capture: true });
 
     // ── Native select change ───────────────────────────────────────────────────
+    // Captures both the raw value and the option's visible label — labels
+    // are far more stable across environments than values, which are often
+    // database IDs that differ between staging/prod fixtures. `selections`
+    // covers <select multiple>, where `value` alone only ever reflects the
+    // first selected option and silently drops the rest.
     document.addEventListener('change', (e) => {
       if (!isRecording) return;
+      if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target || target.tagName.toLowerCase() !== 'select') return;
       const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-      sendEvent({ type: 'selectOption', selector, frameChain, value: target.value, selectorCandidates });
+      const selections = [...target.selectedOptions].map(o => ({
+        value: o.value,
+        label: (o.text || '').trim(),
+        index: o.index
+      }));
+      sendEvent({
+        type: 'selectOption',
+        selector,
+        frameChain,
+        selectorCandidates,
+        value: target.value,
+        multiple: target.multiple,
+        selections
+      });
+    }, { capture: true });
+
+    // ── Checkbox / radio change ─────────────────────────────────────────────────
+    // Recorded here rather than on 'click': the browser applies a checkbox's
+    // default action (toggling .checked) only after the click event finishes
+    // dispatching, so 'change' is the first point where the new value is
+    // reliable. For radios, only the newly-checked control fires 'change' —
+    // the sibling that got deselected does not — which matches how
+    // check()/selectByValue() naturally deselect the rest of the group.
+    document.addEventListener('change', (e) => {
+      if (!isRecording) return;
+      if (!e.isTrusted) return;
+      const target = resolveTarget(e);
+      if (!isNativeCheckableInput(target)) return;
+      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
+      sendEvent({ type: target.checked ? 'check' : 'uncheck', selector, frameChain, selectorCandidates, nativeInput: true });
     }, { capture: true });
 
     // ── File input change ──────────────────────────────────────────────────────
     document.addEventListener('change', (e) => {
       if (!isRecording) return;
+      if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target || target.tagName.toLowerCase() !== 'input') return;
       if ((target.getAttribute('type') || '').toLowerCase() !== 'file') return;
@@ -559,6 +783,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // ── Drag and Drop ──────────────────────────────────────────────────────────
     document.addEventListener('dragstart', (e) => {
       if (!isRecording) return;
+      if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target) return;
       dragSourceElement = target;
@@ -568,6 +793,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     document.addEventListener('drop', (e) => {
       if (!isRecording || !dragSourceSelector) return;
+      if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target) return;
       const { selector: targetSelector, frameChain } = getBest(target);
@@ -587,6 +813,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     // the traffic-light overlay itself would flag every hover as "reactive".
     document.addEventListener('mouseover', (e) => {
       if (!isRecording) return;
+      if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target || isOwnUINode(target)) return;
 
@@ -594,16 +821,28 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (hoverObserver) hoverObserver.disconnect();
 
       let mutated = false;
+      // Captured once per hover, not per mutation — the layout only needs to
+      // reflect the state right as the user started hovering.
+      const targetRect = target.getBoundingClientRect();
 
       hoverObserver = new MutationObserver((mutations) => {
         for (const m of mutations) {
           const mt = m.target;
           if (isOwnUINode(mt)) continue;
+
+          if (m.type === 'attributes') {
+            // Only attribute changes on the hovered element itself count —
+            // a class/style toggle on some unrelated part of the page (an ad
+            // rotator, a live ticker) is not a reaction to this hover.
+            if (mt !== target) continue;
+          }
+
           if (m.type === 'childList') {
-            const meaningfulAdd = [...m.addedNodes].some(n => !isOwnUINode(n));
-            const meaningfulRemove = [...m.removedNodes].some(n => !isOwnUINode(n));
+            const meaningfulAdd = [...m.addedNodes].some(n => isHoverReactiveNode(n, targetRect));
+            const meaningfulRemove = [...m.removedNodes].some(n => isHoverReactiveNode(n, targetRect));
             if (!meaningfulAdd && !meaningfulRemove) continue;
           }
+
           mutated = true;
           return;
         }
@@ -611,7 +850,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       hoverObserver.observe(document.body || document.documentElement, {
         childList: true,
         subtree: true,
-        attributes: true
+        attributes: true,
+        attributeFilter: ['aria-expanded', 'aria-haspopup', 'aria-hidden', 'class', 'style']
       });
 
       hoverTimer = setTimeout(() => {
@@ -667,6 +907,14 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     // Note: SPA navigation (pushState/replaceState/popstate/hashchange) is
     // recorded by the background via browser.webNavigation listeners.
+
+    // ── Flush pending fills before the page unloads ────────────────────────────
+    // Without this, a fill debounced at t=0 whose page navigates at t=200ms
+    // (well within the 400ms window) would be silently dropped — the timer
+    // never fires because the document (and this script) is gone.
+    window.addEventListener('pagehide', () => {
+      if (isRecording) flushPendingFills();
+    });
   }
 
   /**
@@ -683,6 +931,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     document.addEventListener('scroll', (e) => {
       if (!isRecording) return;
+      if (!e.isTrusted) return;
 
       const isWindowScroll = e.target === document || e.target === document.documentElement;
       const scrollable = isWindowScroll ? null : e.target;
