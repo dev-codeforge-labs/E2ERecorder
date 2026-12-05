@@ -42,7 +42,7 @@ A browser extension for **Firefox** and **Chrome** that records user interaction
   | Visible text | 60 |
   | First CSS class | 30 |
   | Tag name | 10 |
-  | `nth-child` (fallback) | 5 |
+  | `nth-of-type` (fallback) | 5 |
 
   Dynamic IDs/classes (≥ 3 consecutive digits, `css-`, `Mui`, `chakra-`, `ng-`) receive a −50 penalty.
 
@@ -253,6 +253,7 @@ Popup UI  ←── re-renders on every STATE_UPDATED
 - Zero outbound network requests — no analytics, no telemetry, no external scripts.
 - All recorded data is stored exclusively in `browser.storage.local` (sandboxed to the extension).
 - Password fields and credential inputs are masked before storage and never written in plain text.
+- Tokens in URLs (query strings, OAuth fragments, reset links, `user:pass@`) are masked the same way; network requests are recorded as method, path, status and JSON shape only, never values.
 - Uninstalling the extension removes all associated storage automatically.
 
 Full policy: [`docs/privacy-policy.html`](docs/privacy-policy.html)

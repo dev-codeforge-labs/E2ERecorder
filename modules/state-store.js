@@ -18,6 +18,15 @@ const StateStore = {
     tabs: {},
     events: [],
     suggestedAssertions: [],
+    // Network effects seen while recording (method, path, status, JSON shapes; never values).
+    network: [],
+    // The user's own title and intent for the exported test (E2EForge bundle).
+    testMeta: {},
+    // The user's decisions about variables, by recorded value (E2EForge bundle, plan task 2.3.3).
+    variableOverrides: {},
+    // Preconditions and data lifecycle of the exported test (plan task 2.4.4).
+    authenticatedAs: {},
+    lifecycleSettings: {},
     logs: []
   },
 

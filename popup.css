@@ -595,6 +595,7 @@ body {
 
 /* ── Assertion cards ─────────────────────────────────────────────────────────── */
 .assertion-card {
+  flex-wrap: wrap;
   display: flex;
   align-items: flex-start;
   gap: 6px;
@@ -746,6 +747,68 @@ body {
 }
 
 /* ── Export actions ──────────────────────────────────────────────────────────── */
+.scope-badge { width: 100%; font-size: 10px; color: var(--text-muted); margin-top: 2px; }
+.scope-badge.scope-warn { color: var(--amber); font-weight: bold; }
+.gone-status { width: 100%; font-size: 10px; color: var(--text-muted); margin-top: 2px; }
+.gone-status.gone-waiting { font-style: italic; }
+.gone-status.scope-warn { color: var(--amber); font-weight: bold; }
+.checkpoint-settings { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; width: 100%; margin-top: 4px; }
+.checkpoint-settings select, .checkpoint-settings input { font-size: 11px; padding: 2px 4px; border: 1px solid var(--border); border-radius: 4px; }
+.checkpoint-label { flex: 1; min-width: 100px; }
+.btn-widen { font-size: 11px; padding: 2px 6px; cursor: pointer; }
+
+.variables-panel { margin-bottom: 8px; }
+.setup-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 4px; }
+.setup-row label { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-muted); flex: 1; min-width: 160px; }
+.setup-row input, .setup-row select { font-size: 11px; padding: 2px 4px; border: 1px solid var(--border); border-radius: 4px; }
+.setup-row label input { flex: 1; min-width: 80px; }
+.variables-title { font-size: 12px; font-weight: bold; color: var(--text-muted); margin-bottom: 4px; }
+.variables-hint { font-weight: normal; font-size: 10px; color: var(--text-dim); }
+.variables-list { display: flex; flex-direction: column; gap: 4px; }
+.variables-empty { font-size: 11px; color: var(--text-dim); }
+.variable-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px; }
+.variable-row input, .variable-row select { font-size: 11px; padding: 2px 4px; border: 1px solid var(--border); border-radius: 4px; }
+.variable-name { width: 110px; font-family: monospace; }
+.variable-env { width: 130px; font-family: monospace; }
+.variable-value { flex: 1; min-width: 60px; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.variable-secret { background: var(--bg-elevated); border-left: 3px solid var(--red); }
+.variable-captured { background: var(--bg-elevated); border-left: 3px solid var(--accent-light); }
+.variable-ignored { opacity: 0.6; }
+
+.export-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.export-meta label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.export-meta input {
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+
+.variables-panel input, .variables-panel select, .setup-row input, .setup-row select,
+.checkpoint-settings input, .checkpoint-settings select, .export-meta input, .variable-row input, .variable-row select {
+  background: var(--bg-base);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+}
+.variable-row { background: var(--bg-elevated); }
+.variables-title { color: var(--text-primary); }
+.variables-hint { display: block; }
+.setup-summary-line { display: block; }
+.btn-widen { background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border); border-radius: 4px; }
 .export-actions {
   display: flex;
   align-items: center;
@@ -1066,3 +1129,5 @@ body {
   word-break: break-all;
   white-space: pre-wrap;
 }
+
+.value-role, .intent-input { background: var(--bg-base); color: var(--text-primary); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font-size: 11px; max-width: 100%; }
