@@ -59,6 +59,7 @@ E2ERecorder/
 ├── modules/
 │   ├── state-store.js         # browser.storage.local abstraction (StateStore object)
 │   ├── selectors.js           # SelectorEngine — scoring, Shadow DOM, iframe chains
+│   ├── e2eforge-locators.js   # GENERATED from E2EForge @e2eforge/locators: fingerprint + v1 locators
 │   ├── compilers.js           # Compilers — Playwright TS/PY, Cypress, Selenium
 │   └── assertion-engine.js    # AssertionEngine — DOM-change heuristics
 ├── icons/
@@ -103,7 +104,7 @@ E2ERecorder/
   "content_scripts": [{
     "matches": ["<all_urls>"],
     "all_frames": true,
-    "js": ["modules/selectors.js", "modules/state-store.js", "content.js"],
+    "js": ["modules/selectors.js", "modules/state-store.js", "modules/e2eforge-locators.js", "content.js"],
     "run_at": "document_start"
   }],
   "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
@@ -245,6 +246,11 @@ interface RecorderState {
   tabs: Record<string, TabEntry>;
   events: RecordedEvent[];
   suggestedAssertions: AssertionSuggestion[];
+  variableOverrides: Record<string, { name?: string; kind?: 'generated' | 'literal' | 'ignore'; generator?: string; env?: string; precondition?: 'skip' | 'fail' | 'off' }>;  // §7.10
+  authenticatedAs: { role?: string; strategy?: 'storageState' | 'external'; onMissing?: 'skip' | 'fail' };  // §7.10
+  lifecycleSettings: { creates?: string[]; cleanup?: 'inSteps' | 'fixture' | 'none'; deletable?: boolean };  // §7.10
+  testMeta: { title?: string; intent?: string };  // §7.10: the user's title and intent for the exported test
+  network: RecordedNetwork[];  // §7.8: { call: NetworkCall, startedAt, endedAt, at, documentStartedAt, initiator, periodic?, ids?, frameChain, tabId, frameId } (≤1000)
   logs: LogEntry[];
 }
 
@@ -261,12 +267,16 @@ interface RecordedEvent {
   frameId: number;       // 0 = top frame
   frameChain: string[];  // [] = top frame; ["iframe[name='x']"] = one iframe deep
   timestamp: number;     // Date.now()
+  trigger?: { from: number; to: number }; // §7.8: page time of the step's first and last DOM event
+  intent?: string;       // §7.10: the user's own intent text for the step (absent = generated)
   manual?: boolean;      // true for manually inserted steps (INSERT_EVENT)
 
   // Type-specific fields:
   url?: string;          // navigate
   selector?: string;     // click, fill, keypress, hover, scroll, selectOption, …
   selectorCandidates?: SelectorCandidate[];
+  target?: RecordedTarget;   // v1 target (see §7.7): fingerprint + structured locators
+  sourceTarget?: RecordedTarget; // dragAndDrop source
   value?: string;        // fill, selectOption
   masked?: boolean;      // fill — true when value replaced with ENV_SECRET_PARAM
   key?: string;          // keypress
@@ -368,6 +378,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
 | `ACCEPT_ASSERTION` | Sets `assertion.accepted = true`. |
 | `DISCARD_ASSERTION` | Sets `assertion.accepted = false`. |
 | `ADD_ASSERTION` | Appends a new `AssertionSuggestion` to `state.suggestedAssertions`. |
+| `RECORD_NETWORK` | Appends a network effect (shapes only, §7.8) to `state.network` while recording; no broadcast. |
 | `CLEAR_SESSION` | Calls `StateStore.reset()`. |
 | `LOG_ENTRY` | Calls `appendLog(level, source, msg)`. |
 | `CLEAR_LOGS` | Sets `state.logs = []`. |
@@ -690,6 +701,243 @@ function setNativeValue(el, value) {
 }
 ```
 
+### 7.7 v1 Target (`modules/e2eforge-locators.js`)
+
+Every event recorded on an element (click, dblclick, rightclick, fill, check/uncheck,
+keypress with a target, selectOption, fileUpload, hover, scroll on a container,
+dragAndDrop — `target` and `sourceTarget` — and `elementVisible` assertions) also carries a
+`target` in the E2EForge bundle v1 format: a **fingerprint** (role, accessible name, label,
+containers, nearest heading, list position, state, allow-listed attributes) and **structured
+locators** converted from `selector` + `selectorCandidates` and checked against the live
+element (a role locator with the wrong role or name is dropped; the fingerprint's
+`getByRole(role, { name, exact })` is added).
+
+- `modules/e2eforge-locators.js` is **generated** by E2EForge
+  (`npm run extension:bundle -w @e2eforge/locators`); `extension:bundle:check` fails when the
+  copy is out of date. Never edit it here.
+- Recording never depends on it: if the global `E2EForgeLocators` is missing or throws,
+  `buildTarget()` logs a warning and the event is recorded without `target`, as before.
+- Privacy: field values are never read into the fingerprint, but accessible names include the
+  value of an embedded text field (a table row's name contains its inputs). Values of password
+  fields and of every field `maskSensitiveValue()` would mask are replaced by `«…»` in the
+  whole target.
+- Size: about 0.6–1 KB per event (1,000 steps ≈ 1 MB of `storage.local`).
+- Kept in step with `selector` by the background (`syncTarget`): `UPDATE_EVENT_SELECTOR` (the
+  chosen selector's locators lead, the fingerprint is kept), `DISCARD_SELECTOR_CANDIDATE`
+  (its locators disappear) and `INSERT_EVENT` (a manual step gets a thin target: tag, role and
+  name from its selectors only). At every start the background adds a thin target to events
+  that have a selector and none (recordings from 2.0.x). The background loads the generated
+  module (Firefox: `manifest.json` background scripts; Chrome: `importScripts`) and uses only
+  its pure functions.
+- Not yet: the compilers still use `selector`, not `target`.
+
+### 7.8 Network effects (`modules/e2eforge-main.js`, MAIN world)
+
+The MAIN-world script was called `e2eforge-network.js` until E2EForge plan task 3.1.1; it is now
+`e2eforge-main.js` and also hosts the source-hint bridge (§7.11).
+
+A second content script, declared with `"world": "MAIN"` at `document_start`, runs in the
+page's own JavaScript world (content scripts cannot see the page's `fetch`/XHR otherwise). It
+is **generated** by E2EForge (same build and sync check as §7.7) and defines no global.
+
+- It wraps `window.fetch` and `XMLHttpRequest.prototype.open/send`. The page gets the original
+  promise / XHR untouched; bodies are read from a clone; errors of the wrapper are swallowed.
+- It only works while recording: `content.js` sends `e2eforge:network-control`
+  (`{ enabled }`) on every recording state change; while off, the wrappers only forward.
+- For each completed request it dispatches `e2eforge:network` with a `NetworkCall` (bundle v1):
+  method, path (no query string or fragment; origin only for other origins), status,
+  duration, and the **shape** of JSON request and response bodies (types and keys). Values are
+  read in the page and never leave it. Maps keyed by data (ids, e-mails, dates), streams,
+  non-JSON and bodies over 2 MB keep no shape.
+- `content.js` forwards it as `RECORD_NETWORK`; the background stores it in `state.network`
+  with tab, frame and start/end times (at most 1,000 per session, oldest dropped).
+- Which step caused each request (E2EForge plan task 2.2.2). Both sides use **page time**
+  (`performance.timeOrigin + event.timeStamp`), the same clock in the MAIN and isolated worlds:
+  - every recorded step carries `trigger: { from, to }`, the page time of its first and last
+    DOM event (a fill: first to last keystroke; a scroll: first to last scroll event; a drop:
+    from the dragstart);
+  - every request carries `at` (its start), `documentStartedAt` and `initiator`
+    (`{ type, at, causal }`): the user event being dispatched when it started (`causal`); for
+    a setTimeout callback, the causal initiator of the code that set it (a debounced search);
+    otherwise the last deliberate interaction of the document (not causal); `null` when the
+    user had not interacted with the document yet. `periodic: true` marks requests made from a
+    `setInterval` callback; setInterval is wrapped always (polling started before the
+    recording is still polling), setTimeout only while recording.
+  - `correlateNetwork` (E2EForge, shipped in `modules/e2eforge-locators.js`) joins them: the
+    step whose trigger contains the initiator (1 s of slack either side); for a fresh document
+    with no interaction, its navigation; polling (periodic, or repeating with no step to
+    explain it) is never an effect. The bundle exporter (2.5.1) calls it; the recorder stores
+    raw data only.
+- Server-generated ids (E2EForge plan task 2.3.2). For a JSON object response the record also
+  has `ids: { salt, refs: [{ pointer, hash }] }`: the RFC 6901 pointer of each id-like value
+  (id-like key such as `id`, `customerId`, `order_number`, or a UUID; holds a digit; 2–64
+  characters; never inside arrays; at most 20) and its cyrb53 hash with a random per-document
+  salt. **The value itself is never stored.** `detectCaptures` (E2EForge) recognises the id
+  where it reappears in clear (a later request path, a page URL, an element text, a typed
+  value) and turns it into a `captured` variable with a `capture` on the step of the
+  response. Limitation: a short numeric id can be recovered from its hash by trying every
+  number; ids are not personal data, and personal data never matches the id rules.
+- Firefox: `"world": "MAIN"` needs Firefox 128; on older versions the script runs isolated and
+  sees nothing (recording is unaffected).
+
+### 7.11 Source hints (`target.source`, MAIN world)
+
+E2EForge plan task 3.1.1. Where an element comes from in the source code can only be read in the
+page's own JavaScript (Angular's `ng`, React fibers, Vue component instances), which the isolated
+content script cannot see. `content.js` asks, synchronously, through DOM events:
+`E2EForgeLocators.requestSource(element)` dispatches `e2eforge:source-request` ON THE ELEMENT with
+a fresh nonce; the MAIN-world script (`installSourceBridge`, capture listener on the document,
+`composedPath()[0]` so open shadow roots work) asks its probes and dispatches
+`e2eforge:source-reply` with the nonce and the hint; the reply arrives before `dispatchEvent`
+returns. Details are JSON strings (Firefox). The hint is validated (`sanitizeSourceHint`: known
+framework and `via`, strings capped, paths made repo-relative) and stored as `target.source` on
+the event (and kept when the user changes the selector). Probes, all asked and their answers merged (a build attribute's
+file and line win; the runtime gives component and owners):
+- Angular (plan 3.2.1): in dev mode, `window.ng.getOwningComponent` (the component whose template
+  holds the element), its selector (`ɵcmp.selectors`), the owner chain up to the root (through the
+  DOM when a component was created dynamically, e.g. by `router-outlet`), the class file and line
+  from `ɵcmp.debugInfo` (Angular 17.3+ dev builds), the version from `ng-version`. In production
+  only `{ framework: angular, frameworkVersion, via: heuristic }`.
+- Build-time attributes (`data-src`, `data-source`, `data-source-file`/`-line`,
+  react-dev-inspector, vite-plugin-vue-inspector), the framework guessed from the file extension.
+- React (plan 3.2.2): the fiber under `__reactFiber$…` (`__reactInternalInstance$…` in React 16).
+  From the element up through its owners (`_debugOwner`), the first fiber whose JSX the APP wrote
+  inside a component (`_debugSource`, React <= 18 with the dev JSX transform) gives file and
+  line, and the component that wrote it; elements rendered by a library (react-router's `<a>`)
+  thus point at the app's `<NavLink>`. React 19 has no `_debugSource`: component and owner chain
+  only (a build attribute can add the file). Production: `{ framework: react, via: heuristic }`.
+  Line numbers are whatever the dev toolchain gave React (seen shifted by +19 lines with
+  @vitejs/plugin-react 4.7 + React Refresh; the file is right).
+- JSF and JSP (plan 3.2.4), server-rendered: heuristics from the markup, saying so
+  (`via: id-prefix` / `heuristic`). JSF is recognised by the view-state field
+  (`javax|jakarta.faces.ViewState`) or `window.jsf` / `mojarra` / `PrimeFaces`. A client id
+  (`form:table:3:edit`) is the naming containers' ids joined with `:`: segments that are row
+  indexes or generated (`j_idt12`) are dropped, the rest is the owner chain and the last one the
+  component (PrimeFaces helper suffixes such as `_input` removed); `componentSelector` is the id
+  with row indexes as `*` (what to search for in the .xhtml); the view comes from the form's
+  `action` (`customers.xhtml`). JSP has no marker except a `.jsp`/`.jspx` page address (document or
+  form action): `component` is the page's name. Thymeleaf leaves no trace in the rendered page
+  (only build attributes can name its templates).
+- Vue 3 (plan 3.2.3): `__vueParentComponent` on every mounted node (dev builds and builds with
+  `__VUE_PROD_DEVTOOLS__`) is the component instance whose render made the node: `type` (name from
+  `name`, the inferred `__name`, or the file name), `parent` (owner chain), `appContext.app.version`,
+  and `type.__file` (the .vue file, set by the SFC compiler in dev builds; made repo-relative by
+  the bridge). Vue gives the FILE, not the line: a line only comes from a build attribute
+  (vite-plugin-vue-inspector's `data-v-inspector`), merged by the bridge. Production builds: no hint.
+Trust: the page can answer a live request itself; a hint is advice for whoever looks for the
+source, never a locator. Verified in Chromium and Firefox (extension:e2e, extension:live).
+
+### 7.10 Bundle v1 export
+
+E2EForge plan task 2.5.1. After stopping a recording the popup shows an **E2EForge bundle**
+button next to Download. It sends `EXPORT_BUNDLE`; the background builds the bundle from the
+stored state with `E2EForgeLocators.buildBundle({ events, network, initialUrl })` and replies
+`{ ok, bundle, warnings, issues }`; the popup downloads it as `e2e-bundle.json` through
+`DOWNLOAD_FILE`. Nothing leaves the device.
+
+`buildBundle` (pure, in E2EForge) assembles: one step per recorded action with its v1 `target`
+(a thin one from the legacy selector when missing); variables bound from typed and chosen
+values (2.3.1), captured server ids with `captures` and templated request URLs (2.3.2),
+secrets for masked fields (2.3.4); `effects.network` per step (2.2.2); contexts per tab (a
+secondary page is `openedBy` the click that opened it); navigations as `trigger: user`, or
+`app` when they follow a step within 5 s (then also the previous step's `effects.navigatedTo`).
+Every step gets an `intent` (E2EForge plan task 2.4.1): the user's own text (`source: user`)
+or a generated sentence (`source: generated`, `generateIntent`: `Click the "Create" button`,
+`Type {{customerName}} in "Customer name"`, `Select "Spain" in "Country"`). Generated text never
+holds a typed literal value: only variables, chosen option labels and control names (taken from
+the target's templated locator, so data-named controls read through their variable). The user
+edits it in the ⚙ panel of each event (`UPDATE_EVENT_INTENT`, stored as `event.intent`, empty =
+generated; the generated text is the placeholder, from `PREVIEW_INTENTS`) and sets the test
+title and intent in the export section (`SET_TEST_META`, `state.testMeta`).
+Variables UI (E2EForge plan task 2.3.3). After stopping, the export section lists the variables
+the bundle would declare (`PREVIEW_VARIABLES`: generated, reference data, captured server ids,
+secrets) and the user decides what each one is: rename it, switch generated / reference data
+(literal) / not a variable, pick the generator (uniqueText, email, phone, nif, nie, cif, iban,
+postalCode, number, date, uuid) and, for a secret, name its environment variable. Every
+decision is stored in `state.variableOverrides` by the RECORDED VALUE (`secret:<field>` for
+secrets), set with `SET_VARIABLE_OVERRIDE` (`{ name?, kind?, generator?, env? }`, validated in
+the background; null clears) and applied by `buildBundle`, which is rebuilt from the events
+each time: a decision never edits a recorded event. A step's ⚙ panel also says what its
+value is in the exported test (automatic, generated, reference data, not a variable): marking
+a value that is never reused makes it a variable (the old "Extract as variable" button, which
+changed nothing, is now "Make it a variable" and does this).
+Checkpoints (E2EForge plan task 2.4.2). Assertion mode already lets the user click a REGION of
+the page; each assertion card now also has a KIND selector (visible, hidden, text, field value,
+ARIA structure, number of items; a modal: visible / text / structure; a URL change: page
+address), a report label and a **▲ Parent** button that moves the region to the parent element
+(`WIDEN_ASSERTION_REGION` asks the tab's content script, `WIDEN_REGION`; never body or html).
+The choice is stored on the assertion (`assertion.checkpoint = { kind, label }`,
+`UPDATE_ASSERTION`); assertions now also keep `createdAt`, `tabId` and `frameChain`. When
+exporting, every ACCEPTED, enabled assertion becomes a `checkpoint` step right after the step it
+follows (or after the last step recorded before it was made), with `scope` = the region's v1
+target and no expected value: the baseline, captured later by E2EForge on the reference version,
+says WHAT. The assertions take part in the variable binding as events, so a region that shows
+the customer the test created is located through its variable (a row: `filter.hasText`).
+`scopeData` and `warnings` (E2EForge plan task 2.4.3, spec §10): when the user picks a region
+the content script captures its static facts (`E2EForgeLocators.captureRegion`: the text units
+of the visible subtree, each `chrome` / `volatile` / `data`, and the repeated groups they belong
+to: table rows without header rows, list items, options, articles, else same-tag siblings
+excluding cells and inline parts). They are stored on the assertion (`assertion.region`) after
+the background masks the texts like DOM snippets, except texts holding a value the user typed
+(`maskRegion`). Form values are never read. At export, with the session values known, the
+classification runs: units holding a created value (generated, captured or any typed one) or a
+reference value (literal variables) are marked; a repeated group with data and no created unit
+is pre-existing; the table of spec §10 gives `static` / `createdData` / `mixed` /
+`preexisting`; a region whose LOCATOR filters by a created variable is `createdData` (rule 0).
+Warnings: `containsPreexistingData`, `volatileContent` (a date, number or counter as a whole
+unit; no normalisation rules are offered yet), `largeRegion`, `noSemanticLocator`. Each
+assertion card shows the result (`PREVIEW_CHECKPOINTS`), with the advice to narrow the region
+to the created record or pick another one; nothing is applied automatically. Without a captured
+region (assertions suggested by the page engine, older recordings) a provisional rule applies.
+Limits: a captured server id shown in a region is masked like any long number, so it does not
+count as created evidence by itself; a heading that shows another record's name is `chrome`. Discarded, pending and accessibility-warning assertions are not exported. A
+`network` checkpoint (from a recorded request) is not offered yet.
+Preconditions and lifecycle (E2EForge plan task 2.4.4). The export section has a **Test setup**
+panel. `referenceData` preconditions are derived: every `literal` variable (an option chosen
+from a list) must be selectable at the step that chose it (`check.atStep` + `option: {var}`);
+by default the test is skipped with a reason when it is missing, and each variable's row in the
+Variables list can make it fail or switch the check off (`variableOverrides[value].precondition`).
+`authenticatedAs` is typed by the user (`SET_AUTH`, patch: role, strategy storageState or
+external, onMissing): the recorder cannot know who was signed in. The data **lifecycle** is
+derived from the network effects: entities created by successful POSTs (login, search and token
+endpoints excluded; the entity is the last non-id path segment, singular), `cleanup: inSteps` +
+`deletable: true` when a successful DELETE removes each of them, else `none`; the user may
+override creates, cleanup and deletable (`SET_LIFECYCLE`, patch; null removes a field). The
+popup states what was detected and what is declared (`PREVIEW_TEST`). The test lists its
+precondition ids. State: `authenticatedAs`, `lifecycleSettings`.
+Left out, with a warning: events without a target, `elementVisible` and other internal events.
+Warned: a multi-select exports its first option only, a file upload needs its fixture name.
+`issues` is a lightweight structural check (unknown variables, captured without capture, secret
+without env, duplicate ids, no steps); full validation is `@e2eforge/schema`. Not yet exported:
+checkpoint `network` / `ignore` / `normalize` editing; the test is one test `t01`, titled
+by the user or "Recorded session <date>".
+
+### 7.9 Secrets in URLs and DOM snippets
+
+E2EForge plan task 2.6.1. A URL can carry credentials, so every URL the recorder stores goes
+through `E2EForgeLocators.maskUrl` (module `modules/e2eforge-locators.js`; without it the URL
+is kept unchanged and recording still works). It is applied in the background to: the start
+URL (`state.initialUrl`, `state.tabs[].url` and the first `navigate`), the `url` of every
+event received (`RECORD_EVENT`), SPA navigations (`recordNavigation`), `expectedUrl` of
+assertions, and every log line (URLs inside the text). Network paths (§7.8) and hrefs in
+fingerprints and DOM snippets use the same function.
+
+- Replaced by `ENV_SECRET_PARAM` (the placeholder of masked fields): query and fragment
+  parameters whose NAME is a secret (token, password, api key, signature, session id, csrf,
+  ...), any value shaped like a credential (JWT, long hex, long opaque string), values of
+  `code`, `state`, `key`, `session`, `hash` or `nonce` only when they look like a token, and
+  path segments that are a JWT or opaque string or follow a secret word (`/reset/<x>`,
+  `/token/<x>`, `/verify/<x>`).
+- Removed: `user:pass@` in the authority.
+- Kept: ordinary parameters (`?q=ACME`), numeric ids, UUIDs, Mongo ObjectIds and
+  `C-90417`-style ids (bindings of task 2.3.1 and captures of 2.3.2 need them), hash routes.
+- A fragment with `=` is read as parameters (OAuth implicit flow); one starting with `/` as a
+  path (hash routing).
+- DOM snippets (`sanitizedSnippet`) also mask credentials written as text (`api_key: x`,
+  `Bearer x`), long hex strings and URLs shown in the text.
+- Effect on the legacy flow: a replay or an exported test that navigates to a masked URL gets
+  `ENV_SECRET_PARAM` in place of the token, exactly as masked fields do.
+
 ---
 
 ## 8. Selector Engine (`modules/selectors.js`)
@@ -712,7 +960,7 @@ The engine is wrapped in an IIFE and exposed as the global `const SelectorEngine
 | 8 | Visible text (`innerText`, ≤ 50 chars, no long number runs) | 60 | — | — |
 | 9 | First CSS class | 30 | Matches `UNSTABLE_PATTERN` | −50 |
 | 10 | Tag name only | 10 | — | — |
-| 11 | `nth-child` positional | 5 | — | — |
+| 11 | `nth-of-type` positional (same-tag index) | 5 | — | — |
 
 `UNSTABLE_PATTERN = /(\d{3,}|css-|Mui|chakra-|ng-|star-)/i`
 

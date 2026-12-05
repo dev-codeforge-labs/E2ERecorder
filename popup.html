@@ -96,9 +96,36 @@
       <textarea id="code-output" class="code-output" readonly spellcheck="false"
         placeholder="Generated test code will appear here..."></textarea>
 
+      <div class="variables-panel" id="test-setup">
+        <div class="variables-title">Test setup <span class="variables-hint">what the test needs before it runs, and what it leaves behind</span></div>
+        <div class="setup-row">
+          <label>Signed in as <input id="auth-role" type="text" maxlength="60" placeholder="role (empty: no precondition)"></label>
+          <select id="auth-strategy" title="How the runner gets the session"><option value="storageState">A saved session</option><option value="external">Provided outside</option></select>
+          <select id="auth-onmissing" title="If the session is not available"><option value="fail">Fail the test</option><option value="skip">Skip the test</option></select>
+        </div>
+        <div class="setup-row">
+          <label>Creates <input id="lifecycle-creates" type="text" maxlength="120" placeholder="detected from the requests"></label>
+          <select id="lifecycle-cleanup" title="What happens to what the test creates"><option value="">Cleanup: automatic</option><option value="inSteps">The test deletes it</option><option value="fixture">The runner cleans up</option><option value="none">It stays (prefix marks it)</option></select>
+          <select id="lifecycle-deletable" title="Can the records be removed at all?"><option value="">Deletable: automatic</option><option value="true">Deletable</option><option value="false">Cannot be deleted</option></select>
+        </div>
+        <div id="test-setup-summary" class="variables-hint"></div>
+      </div>
+
+      <div class="variables-panel" id="variables-panel">
+        <div class="variables-title">Variables <span class="variables-hint">typed values reused later, server ids and secrets; set what each one is</span></div>
+        <div id="variables-list" class="variables-list"></div>
+      </div>
+
+      <div class="export-meta">
+        <label for="test-title">Test title <input id="test-title" type="text" maxlength="120" placeholder="Recorded session"></label>
+        <label for="test-intent">What it protects <input id="test-intent" type="text" maxlength="300" placeholder="Business behaviour this test protects"></label>
+      </div>
+
       <div class="export-actions">
         <button id="btn-copy" class="btn btn-secondary btn-sm">&#10166; Copy</button>
         <button id="btn-download" class="btn btn-secondary btn-sm">&#8615; Download</button>
+        <button id="btn-export-bundle" class="btn btn-secondary btn-sm" title="Export the recording as an E2EForge bundle (JSON)">&#8615; E2EForge bundle</button>
+        <span id="bundle-status" class="copy-confirm" style="display:none"></span>
         <span id="copy-confirm" class="copy-confirm" style="display:none">Copied!</span>
       </div>
     </section>

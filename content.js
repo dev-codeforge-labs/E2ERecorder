@@ -28,6 +28,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   // Drag source element
   let dragSourceElement = null;
   let dragSourceSelector = null;
+  let dragSourceTime = null;
 
   // Hover timer + observer
   let hoverTimer = null;
@@ -66,6 +67,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       const state = await StateStore.get();
       isRecording = state.isRecording;
       isAssertionMode = state.isAssertionMode;
+      setNetworkCapture(isRecording);
     } catch (e) {
       console.warn('[E2ERecorder] Could not read initial state:', e);
       sendLog('warn', `Init failed: ${e.message}`);
@@ -78,8 +80,11 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (!newState) return;
       isRecording = newState.isRecording;
       isAssertionMode = newState.isAssertionMode;
+      setNetworkCapture(isRecording);
       if (!isRecording) hideOverlay();
     });
+
+    attachNetworkBridge();
 
     // Listen for direct messages from background (e.g. selector validation relay)
     browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -88,7 +93,37 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         sendResponse(result);
         return true;
       }
+      if (message.type === 'WIDEN_REGION') {
+        // E2EForge checkpoints (plan task 2.4.2): the region of an assertion becomes its parent
+        // element. Only the frame that holds the element answers.
+        const wanted = (message.frameChain || []).map(normalizeLegacyPositional);
+        const own = SelectorEngine.getFrameChain().map(normalizeLegacyPositional);
+        if (JSON.stringify(wanted) !== JSON.stringify(own)) return false;
+        const element = findElementBySelector(message.selector);
+        let parent = element ? (element.parentElement || (element.getRootNode && element.getRootNode().host)) : null;
+        while (parent && isOwnUINode(parent)) parent = parent.parentElement;
+        if (!parent || parent === document.body || parent === document.documentElement) {
+          sendResponse({ ok: false, error: 'No larger region' });
+          return true;
+        }
+        const { selector, target: recordedTarget } = getBest(parent);
+        sendResponse({
+          ok: true,
+          selector,
+          target: recordedTarget,
+          region: regionOf(parent),
+          description: parent.innerText ? parent.innerText.trim().substring(0, 80) : ''
+        });
+        return true;
+      }
       if (message.type === 'EXECUTE_STEP') {
+        // tabs.sendMessage(tabId, ...) reaches EVERY frame of the tab and the first response
+        // wins. A step belongs to exactly one frame (the one whose iframe chain matches the
+        // recorded frameChain): the others must not answer, or an iframe would reply
+        // "Selector not found" to a step of the top document.
+        const wanted = (message.event.frameChain || []).map(normalizeLegacyPositional);
+        const own = SelectorEngine.getFrameChain().map(normalizeLegacyPositional);
+        if (JSON.stringify(wanted) !== JSON.stringify(own)) return false;
         executeStep(message.event).then(sendResponse).catch(err => sendResponse({ ok: false, error: err.message }));
         return true;
       }
@@ -97,6 +132,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     attachListeners();
     sendInitialNavigate();
+    resumeGoneWatches();
   }
 
   // ─── Element resolution (used by replay) ─────────────────────────────────────
@@ -108,8 +144,20 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
    * @param {string} selector
    * @returns {Element|null}
    */
-  function findElementBySelector(selector) {
-    if (!selector) return null;
+  // Same rule as normalizeLegacyPositional in modules/compilers.js: positional chains recorded
+  // by engine <= 2.0.2 used :nth-child(n) to mean :nth-of-type(n).
+  const LEGACY_POSITIONAL = /^(?:#(?:[^\s\\>]|\\.)+|[a-z][a-z0-9-]*(?::nth-child\(\d+\))?)(?: > (?:#(?:[^\s\\>]|\\.)+|[a-z][a-z0-9-]*(?::nth-child\(\d+\))?))+$/;
+  function normalizeLegacyPositional(sel) {
+    if (typeof sel !== 'string' || !sel.includes(':nth-child(')) return sel;
+    return sel
+      .split(' >>> ')
+      .map(part => (LEGACY_POSITIONAL.test(part) ? part.replace(/:nth-child\((\d+)\)/g, ':nth-of-type($1)') : part))
+      .join(' >>> ');
+  }
+
+  function findElementBySelector(rawSelector) {
+    if (!rawSelector) return null;
+    const selector = normalizeLegacyPositional(rawSelector);
 
     // Shadow DOM chain: "host >>> inner [>>> deeper…]"
     if (selector.includes(' >>> ')) {
@@ -227,6 +275,36 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
         break;
 
+      // check/uncheck were silently reported as "skip": the replay did nothing for them.
+      // Idempotent like Playwright's check(): click only when the state differs, so the app's
+      // own click/change handlers run. Native inputs expose .checked; custom widgets
+      // (role="switch"/"checkbox") expose aria-checked.
+      case 'check':
+      case 'uncheck': {
+        const want = type === 'check';
+        let current;
+        if ('checked' in el) current = el.checked;
+        else if (el.hasAttribute('aria-checked')) current = el.getAttribute('aria-checked') === 'true';
+        else return { ok: false, error: `Element is not checkable: ${selector}` };
+        if (current !== want) {
+          el.scrollIntoView({ block: 'center', behavior: 'instant' });
+          el.click();
+        }
+        break;
+      }
+
+      case 'dblclick':
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+        el.click();
+        el.click();
+        el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+        break;
+
+      case 'rightclick':
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+        break;
+
       case 'dragAndDrop': {
         const target = event.targetSelector ? findElementBySelector(event.targetSelector) : null;
         if (!target) return { ok: false, error: `Drop target not found: ${event.targetSelector}` };
@@ -259,7 +337,92 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     });
   }
 
+  // ─── Network effects (MAIN-world bridge) ────────────────────────────────────
+  // modules/e2eforge-main.js runs in the page's MAIN world (generated by E2EForge) and wraps
+  // fetch/XHR. It reports method, path, status, duration and the SHAPE of JSON bodies, never
+  // their values, as a DOM event; it only works while we tell it we are recording.
+  const NETWORK_EVENT = 'e2eforge:network';
+  const NETWORK_CONTROL_EVENT = 'e2eforge:network-control';
+  const DIALOG_EVENT = 'e2eforge:dialog';
+  let networkCaptureOn = null;
+
+  function setNetworkCapture(on) {
+    if (networkCaptureOn === on) return;
+    networkCaptureOn = on;
+    document.dispatchEvent(new CustomEvent(NETWORK_CONTROL_EVENT, { detail: JSON.stringify({ enabled: !!on }) }));
+  }
+
+  function sanitizeIds(ids) {
+    if (!ids || typeof ids.salt !== 'string' || !Array.isArray(ids.refs)) return undefined;
+    const refs = ids.refs
+      .filter((r) => r && typeof r.pointer === 'string' && typeof r.hash === 'string')
+      .slice(0, 20)
+      .map((r) => ({ pointer: r.pointer.slice(0, 200), hash: r.hash.slice(0, 16) }));
+    return refs.length ? { salt: ids.salt.slice(0, 32), refs } : undefined;
+  }
+
+  function attachNetworkBridge() {
+    document.addEventListener(NETWORK_EVENT, (e) => {
+      if (!isRecording) return;
+      let detail;
+      try { detail = JSON.parse(String(e.detail)); } catch (err) { return; }
+      if (!detail || !detail.call || !detail.call.request) return;
+      browser.runtime.sendMessage({
+        type: 'RECORD_NETWORK',
+        network: {
+          call: detail.call,
+          startedAt: Number(detail.startedAt) || Date.now(),
+          endedAt: Number(detail.endedAt) || Date.now(),
+          // Plan task 2.2.2: what joins the request to its step (correlateNetwork in E2EForge).
+          at: Number.isFinite(detail.at) ? detail.at : undefined,
+          documentStartedAt: Number.isFinite(detail.documentStartedAt) ? detail.documentStartedAt : undefined,
+          initiator: !('initiator' in detail) ? undefined
+            : detail.initiator && typeof detail.initiator === 'object'
+              ? { type: String(detail.initiator.type), at: Number(detail.initiator.at), causal: detail.initiator.causal === true }
+              : null,
+          periodic: detail.periodic === true ? true : undefined,
+          // Plan task 2.3.2: pointers + salted hashes of the response's id-like values, no values.
+          ids: sanitizeIds(detail.ids),
+          frameChain: SelectorEngine.getFrameChain ? SelectorEngine.getFrameChain() : []
+        }
+      }).catch(() => {});
+    });
+    // Native dialogs (E2EForge plan 10.1.1): the MAIN world reports each answer the person gave
+    // to alert/confirm/prompt; the background puts it on the step that opened the dialog.
+    document.addEventListener(DIALOG_EVENT, (e) => {
+      if (!isRecording) return;
+      let d;
+      try { d = JSON.parse(String(e.detail)); } catch (err) { return; }
+      if (!d || !['alert', 'confirm', 'prompt'].includes(d.type)) return;
+      browser.runtime.sendMessage({
+        type: 'RECORD_DIALOG',
+        dialog: {
+          type: d.type,
+          accept: d.accept === true,
+          promptText: typeof d.promptText === 'string' ? d.promptText.slice(0, 1000) : undefined,
+          at: Number(d.at) || Date.now()
+        }
+      }).catch(() => {});
+    });
+  }
+
   // ─── Event sender ────────────────────────────────────────────────────────────
+
+  // Page time of an event (timeOrigin + timeStamp): the clock the MAIN-world network capture
+  // stamps each request's initiator with (E2EForge plan task 2.2.2), so a request joins the
+  // step whose events caused it exactly. `trigger` = first and last event of the step.
+  function pageTime(e) {
+    try {
+      const t = performance.timeOrigin + e.timeStamp;
+      return Number.isFinite(t) ? Math.round(t * 10) / 10 : undefined;
+    } catch (err) { return undefined; }
+  }
+
+  function triggerOf(e, from) {
+    const to = pageTime(e);
+    if (to === undefined) return undefined;
+    return { from: typeof from === 'number' ? Math.min(from, to) : to, to };
+  }
 
   function sendEvent(event) {
     browser.runtime.sendMessage({
@@ -270,6 +433,13 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         ...event
       }
     }).catch(() => {/* Extension may be reloading */});
+  }
+
+  // Static facts of the region an assertion points at (text units and repeated groups), for the
+  // E2EForge scopeData classification. Texts are masked in the background, which knows the session.
+  function regionOf(element) {
+    if (!element || typeof E2EForgeLocators === 'undefined' || !E2EForgeLocators.captureRegion) return undefined;
+    try { return E2EForgeLocators.captureRegion(element); } catch (err) { return undefined; }
   }
 
   function sendAssertion(assertion) {
@@ -283,6 +453,93 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     }).catch(() => {});
   }
 
+  // ─── "Assert gone" (E2EForge, plan 10.1.2 follow-up) ──────────────────────────
+  // Shift+click in assertion mode marks an element that the next steps should take away (the row
+  // a delete removes). Once it is gone the mark becomes a `hidden` checkpoint after the step it
+  // went away after. Gone is the runner's own rule: the first locator of its target matches no
+  // visible element (E2EForgeLocators.visibleMatchCount). Where that locator cannot be judged in
+  // the page, the element itself must be detached or invisible (on a new page: the recorder's own
+  // selector finds nothing visible). It must stay gone for a while: a list that renders again
+  // takes its rows away for a moment. A full page load ends the watch of the old page; the new
+  // page asks the background for the marks still waiting and watches them there.
+  const GONE_POLL_MS = 250;
+  const GONE_SETTLE_MS = 1000;
+  const GONE_SETTLE_NEW_PAGE_MS = 2000;
+  const goneWatches = new Map(); // assertion id -> { element, locator, selector, settle, since }
+  let goneTimer = null;
+
+  function visibleCount(locator) {
+    if (!locator || typeof E2EForgeLocators === 'undefined' || !E2EForgeLocators.visibleMatchCount) return null;
+    try { return E2EForgeLocators.visibleMatchCount(locator, document); } catch (err) { return null; }
+  }
+
+  function elementShown(el) {
+    if (!el || !el.isConnected) return false;
+    if (typeof E2EForgeLocators !== 'undefined' && E2EForgeLocators.isVisibleElement) {
+      try { return E2EForgeLocators.isVisibleElement(el); } catch (err) { /* below */ }
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function isGoneNow(w) {
+    const n = visibleCount(w.locator);
+    if (n !== null) return n === 0;
+    const el = w.element ? w.element.deref() : null;
+    if (el) return !elementShown(el);
+    return !elementShown(w.selector ? findElementBySelector(w.selector) : null);
+  }
+
+  function checkGoneWatches() {
+    if (!isRecording) return;
+    const now = Date.now();
+    for (const [id, w] of goneWatches) {
+      if (!isGoneNow(w)) { w.since = null; continue; }
+      if (w.since === null) w.since = now;
+      if (now - w.since < w.settle) continue;
+      goneWatches.delete(id);
+      browser.runtime.sendMessage({ type: 'ASSERTION_GONE', assertionId: id, at: w.since }).catch(() => {});
+    }
+    if (goneWatches.size === 0 && goneTimer) { clearInterval(goneTimer); goneTimer = null; }
+  }
+
+  function watchGone(id, w) {
+    goneWatches.set(id, { since: null, ...w });
+    if (!goneTimer) goneTimer = setInterval(checkGoneWatches, GONE_POLL_MS);
+  }
+
+  function markGone(element) {
+    const { selector, frameChain, target: recordedTarget } = getBest(element);
+    const locator = recordedTarget && Array.isArray(recordedTarget.locators) ? recordedTarget.locators[0] || null : null;
+    const id = crypto.randomUUID();
+    sendAssertion({
+      id,
+      type: 'elementHidden',
+      watch: 'gone',
+      goneAt: null,
+      // Visible elements its first locator finds now: 0 means the check could never fail.
+      shownAtMark: visibleCount(locator),
+      afterEventId: null,
+      selector,
+      frameChain,
+      target: recordedTarget,
+      region: regionOf(element),
+      description: element.innerText ? element.innerText.trim().substring(0, 80) : ''
+    });
+    watchGone(id, { element: new WeakRef(element), locator, selector, settle: GONE_SETTLE_MS });
+  }
+
+  function resumeGoneWatches() {
+    browser.runtime.sendMessage({ type: 'GET_GONE_WATCHES' }).then((res) => {
+      const own = JSON.stringify(SelectorEngine.getFrameChain().map(normalizeLegacyPositional));
+      for (const w of (res && res.watches) || []) {
+        if (JSON.stringify((w.frameChain || []).map(normalizeLegacyPositional)) !== own) continue;
+        if (goneWatches.has(w.id)) continue;
+        watchGone(w.id, { element: null, locator: w.locator, selector: w.selector, settle: GONE_SETTLE_NEW_PAGE_MS });
+      }
+    }).catch(() => {});
+  }
+
   // ─── Fill debounce (schedule + flush) ─────────────────────────────────────────
 
   /**
@@ -292,20 +549,22 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
    * 400 ms window, which would otherwise record the click *before* the fill
    * (wrong order) or lose the fill entirely if the click navigates away.
    */
-  function scheduleFill(target, isEditable) {
+  function scheduleFill(target, isEditable, e) {
     const pending = inputDebounceMap.get(target);
     if (pending) clearTimeout(pending.timer);
+    // From the first keystroke of this fill to the last one.
+    const trigger = triggerOf(e, pending && pending.trigger ? pending.trigger.from : undefined);
 
     const run = () => {
       inputDebounceMap.delete(target);
-      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
+      const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
       const rawValue = isEditable ? (target.innerText || '') : (target.value || '');
       const { value, masked } = maskSensitiveValue(target, rawValue);
-      sendEvent({ type: 'fill', selector, frameChain, value, masked, selectorCandidates });
+      sendEvent({ type: 'fill', selector, frameChain, value, masked, selectorCandidates, target: recordedTarget, trigger });
     };
 
     const timer = setTimeout(run, DEBOUNCE_MS);
-    inputDebounceMap.set(target, { timer, run });
+    inputDebounceMap.set(target, { timer, run, trigger });
   }
 
   function flushPendingFills() {
@@ -320,7 +579,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   // ─── Selector helpers ────────────────────────────────────────────────────────
 
   function getBest(element) {
-    return SelectorEngine.getBestSelector(element);
+    const best = SelectorEngine.getBestSelector(element);
+    return { ...best, target: buildTarget(element, best) };
   }
 
   // Returns the best selector result plus all top-N candidates for the popup selector picker.
@@ -330,7 +590,54 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     const allCandidates = candidates.some(c => c.selector === best.selector)
       ? candidates
       : [{ selector: best.selector, score: best.score, unique: true }, ...candidates];
-    return { ...best, selectorCandidates: allCandidates.slice(0, 6) };
+    const selectorCandidates = allCandidates.slice(0, 6);
+    return { ...best, selectorCandidates, target: buildTarget(element, { ...best, selectorCandidates }) };
+  }
+
+  // ─── v1 target (fingerprint + structured locators) ───────────────────────────
+  // Built by E2EForgeLocators (modules/e2eforge-locators.js, generated from E2EForge's
+  // @e2eforge/locators): what the element IS (fingerprint) and how to find it (structured
+  // locators converted from the selectors above and checked against the live element).
+  // Recording never depends on it: if the module is missing or throws, the event is recorded
+  // without a target, as before.
+
+  /** Current values of the fields the recorder masks: they must not reach any target. */
+  function sensitiveValues(element) {
+    const values = [];
+    const roots = [document];
+    const root = element && element.getRootNode ? element.getRootNode() : null;
+    if (root && root !== document && root.querySelectorAll) roots.push(root);
+    for (const r of roots) {
+      for (const field of r.querySelectorAll('input, textarea')) {
+        if (field.value && maskSensitiveValue(field, field.value).masked) values.push(field.value);
+      }
+    }
+    return values;
+  }
+
+  // Where the element comes from in the source code, asked synchronously of the MAIN-world script
+  // (modules/e2eforge-main.js, E2EForge plan task 3.1.1). Advice only; null when nobody can tell.
+  function sourceHintOf(element) {
+    if (!element || typeof E2EForgeLocators === 'undefined' || !E2EForgeLocators.requestSource) return null;
+    try { return E2EForgeLocators.requestSource(element); } catch (err) { return null; }
+  }
+
+  function buildTarget(element, best) {
+    if (!element || typeof E2EForgeLocators === 'undefined') return undefined;
+    try {
+      const target = E2EForgeLocators.buildRecordedTarget(element, {
+        selector: best.selector,
+        score: best.score,
+        selectorCandidates: best.selectorCandidates,
+        frameChain: best.frameChain
+      }, { redactValues: sensitiveValues(element) });
+      const source = sourceHintOf(element);
+      if (target && source) target.source = source;
+      return target;
+    } catch (err) {
+      sendLog('warn', `target not built: ${err && err.message ? err.message : err}`);
+      return undefined;
+    }
   }
 
   /**
@@ -539,10 +846,13 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         e.stopPropagation();
         e.preventDefault();
         removePicker();
+        const frameChain = getBest(element).frameChain;
         sendEvent({
           type: 'click',
           selector: candidate.selector,
-          frameChain: getBest(element).frameChain,
+          frameChain,
+          // The locator the user picked leads; the target adds the fingerprint.
+          target: buildTarget(element, { selector: candidate.selector, score: candidate.score, frameChain }),
           timestamp: Date.now()
         });
       });
@@ -597,11 +907,18 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (isAssertionMode) {
         e.preventDefault();
         e.stopPropagation();
-        const { selector } = getBest(rawTarget);
+        if (e.shiftKey) {
+          markGone(rawTarget);
+          return;
+        }
+        const { selector, frameChain, target: recordedTarget } = getBest(rawTarget);
         sendAssertion({
           type: 'elementVisible',
           afterEventId: null, // Linked to the last event in background
           selector,
+          frameChain,
+          target: recordedTarget,
+          region: regionOf(rawTarget),
           description: rawTarget.innerText ? rawTarget.innerText.trim().substring(0, 80) : ''
         });
         return;
@@ -637,14 +954,14 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (ariaRole) {
         setTimeout(() => {
           const checked = target.getAttribute('aria-checked') === 'true';
-          const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-          sendEvent({ type: checked ? 'check' : 'uncheck', selector, frameChain, selectorCandidates, nativeInput: false });
+          const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
+          sendEvent({ type: checked ? 'check' : 'uncheck', selector, frameChain, selectorCandidates, target: recordedTarget, nativeInput: false, trigger: triggerOf(e) });
         }, 0);
         return;
       }
 
-      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-      sendEvent({ type: 'click', selector, frameChain, selectorCandidates });
+      const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
+      sendEvent({ type: 'click', selector, frameChain, selectorCandidates, target: recordedTarget, trigger: triggerOf(e) });
     }, { capture: true });
 
     // ── Double click ───────────────────────────────────────────────────────────
@@ -656,8 +973,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
       flushPendingFills();
       const target = resolveInteractiveTarget(rawTarget);
-      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-      sendEvent({ type: 'dblclick', selector, frameChain, selectorCandidates });
+      const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
+      sendEvent({ type: 'dblclick', selector, frameChain, selectorCandidates, target: recordedTarget, trigger: triggerOf(e) });
     }, { capture: true });
 
     // ── Right click (context menu) ──────────────────────────────────────────────
@@ -672,8 +989,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       e.preventDefault();
       flushPendingFills();
       const target = resolveInteractiveTarget(rawTarget);
-      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-      sendEvent({ type: 'rightclick', selector, frameChain, selectorCandidates });
+      const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
+      sendEvent({ type: 'rightclick', selector, frameChain, selectorCandidates, target: recordedTarget, trigger: triggerOf(e) });
     }, { capture: true });
 
     // ── Keydown (Escape closes picker; captures special keys) ──────────────────
@@ -691,7 +1008,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (e.altKey && !e.ctrlKey && !e.metaKey) return;
 
       const target = resolveTarget(e);
-      const { selector, frameChain } = target ? getBest(target) : { selector: null, frameChain: [] };
+      const { selector, frameChain, target: recordedTarget } = target ? getBest(target) : { selector: null, frameChain: [] };
 
       // Enter/Tab frequently submit or move off the field being filled —
       // flush first so the fill is recorded ahead of (not after, not lost
@@ -703,10 +1020,12 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         key: e.key,
         selector,
         frameChain,
+        target: recordedTarget,
         ctrlKey: e.ctrlKey,
         shiftKey: e.shiftKey,
         altKey: e.altKey,
-        metaKey: e.metaKey
+        metaKey: e.metaKey,
+        trigger: triggerOf(e)
       });
     }, { capture: true });
 
@@ -718,11 +1037,16 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (!target) return;
       const tag = target.tagName.toLowerCase();
       if (tag === 'select') return; // handled separately
+      // Checkboxes/radios are recorded as check/uncheck on 'change'. Their 'input' event used
+      // to ALSO be recorded as fill("on"), and Playwright's fill() throws on a checkbox.
+      // Files are recorded as fileUpload on 'change'.
+      if (isNativeCheckableInput(target)) return;
+      if (tag === 'input' && (target.getAttribute('type') || '').toLowerCase() === 'file') return;
 
       const isEditable = target.isContentEditable;
       if (!isEditable && tag !== 'input' && tag !== 'textarea') return;
 
-      scheduleFill(target, isEditable);
+      scheduleFill(target, isEditable, e);
     }, { capture: true });
 
     // ── Native select change ───────────────────────────────────────────────────
@@ -736,7 +1060,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target || target.tagName.toLowerCase() !== 'select') return;
-      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
+      const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
       const selections = [...target.selectedOptions].map(o => ({
         value: o.value,
         label: (o.text || '').trim(),
@@ -747,9 +1071,11 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         selector,
         frameChain,
         selectorCandidates,
+        target: recordedTarget,
         value: target.value,
         multiple: target.multiple,
-        selections
+        selections,
+        trigger: triggerOf(e)
       });
     }, { capture: true });
 
@@ -765,8 +1091,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!isNativeCheckableInput(target)) return;
-      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-      sendEvent({ type: target.checked ? 'check' : 'uncheck', selector, frameChain, selectorCandidates, nativeInput: true });
+      const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
+      sendEvent({ type: target.checked ? 'check' : 'uncheck', selector, frameChain, selectorCandidates, target: recordedTarget, nativeInput: true, trigger: triggerOf(e) });
     }, { capture: true });
 
     // ── File input change ──────────────────────────────────────────────────────
@@ -776,8 +1102,8 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       const target = resolveTarget(e);
       if (!target || target.tagName.toLowerCase() !== 'input') return;
       if ((target.getAttribute('type') || '').toLowerCase() !== 'file') return;
-      const { selector, frameChain, selectorCandidates } = getBestWithCandidates(target);
-      sendEvent({ type: 'fileUpload', selector, frameChain, selectorCandidates, filePath: '<!-- replace with actual file path -->' });
+      const { selector, frameChain, selectorCandidates, target: recordedTarget } = getBestWithCandidates(target);
+      sendEvent({ type: 'fileUpload', selector, frameChain, selectorCandidates, target: recordedTarget, filePath: '<!-- replace with actual file path -->', trigger: triggerOf(e) });
     }, { capture: true });
 
     // ── Drag and Drop ──────────────────────────────────────────────────────────
@@ -789,6 +1115,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       dragSourceElement = target;
       const { selector } = getBest(target);
       dragSourceSelector = selector;
+      dragSourceTime = pageTime(e);
     }, { capture: true });
 
     document.addEventListener('drop', (e) => {
@@ -796,16 +1123,36 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       if (!e.isTrusted) return;
       const target = resolveTarget(e);
       if (!target) return;
-      const { selector: targetSelector, frameChain } = getBest(target);
+      const { selector: targetSelector, frameChain, target: recordedTarget } = getBest(target);
+      const sourceTarget = dragSourceElement && dragSourceElement.isConnected
+        ? getBest(dragSourceElement).target
+        : undefined;
       sendEvent({
         type: 'dragAndDrop',
         sourceSelector: dragSourceSelector,
         targetSelector,
-        frameChain
+        frameChain,
+        target: recordedTarget,
+        sourceTarget,
+        trigger: triggerOf(e, dragSourceTime)
       });
       dragSourceElement = null;
       dragSourceSelector = null;
+      dragSourceTime = null;
     }, { capture: true });
+
+    // Where the pointer was last pressed. The page changing under a pointer that has not moved
+    // since (a click that routes to a new view, a list re-rendering) fires mouseover too: that is
+    // not a hover anybody meant (found on a real Angular app: every Edit link added one). A press
+    // also ends any hover still waiting for the page to react: what changes after it is the
+    // effect of the press (the pointer arriving at a link it then clicks is no hover).
+    let lastPressPoint = null;
+    document.addEventListener('mousedown', (e) => {
+      if (!e.isTrusted) return;
+      lastPressPoint = { x: e.clientX, y: e.clientY };
+      if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+      if (hoverObserver) { hoverObserver.disconnect(); hoverObserver = null; }
+    }, { capture: true, passive: true });
 
     // ── Deliberate hover ───────────────────────────────────────────────────────
     // Records a hover only if the page's DOM reacts within the dwell window.
@@ -817,13 +1164,18 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       const target = resolveTarget(e);
       if (!target || isOwnUINode(target)) return;
 
-      if (hoverTimer) clearTimeout(hoverTimer);
-      if (hoverObserver) hoverObserver.disconnect();
+      if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+      if (hoverObserver) { hoverObserver.disconnect(); hoverObserver = null; }
+      // Picking a checkpoint: the pointer is aiming at the element to check, not hovering on
+      // purpose, and the page is often still rendering under it (found on a real Angular app).
+      if (isAssertionMode) return;
+      if (lastPressPoint && Math.abs(e.clientX - lastPressPoint.x) < 2 && Math.abs(e.clientY - lastPressPoint.y) < 2) return;
 
       let mutated = false;
       // Captured once per hover, not per mutation — the layout only needs to
       // reflect the state right as the user started hovering.
       const targetRect = target.getBoundingClientRect();
+      const hoverTrigger = triggerOf(e);
 
       hoverObserver = new MutationObserver((mutations) => {
         for (const m of mutations) {
@@ -855,9 +1207,9 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       });
 
       hoverTimer = setTimeout(() => {
-        if (mutated) {
-          const { selector, frameChain } = getBest(target);
-          sendEvent({ type: 'hover', selector, frameChain });
+        if (mutated && !isAssertionMode) {
+          const { selector, frameChain, target: recordedTarget } = getBest(target);
+          sendEvent({ type: 'hover', selector, frameChain, target: recordedTarget, trigger: hoverTrigger });
         }
         if (hoverObserver) { hoverObserver.disconnect(); hoverObserver = null; }
       }, 600);
@@ -928,6 +1280,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     let newContentDetected = false;
     let pendingScrollable = null; // Element | null (null = window)
     let pendingDelta = { x: 0, y: 0 };
+    let scrollTrigger = null;
 
     document.addEventListener('scroll', (e) => {
       if (!isRecording) return;
@@ -953,6 +1306,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
       pendingScrollable = scrollable;
       pendingDelta = { x: pendingDelta.x + deltaX, y: pendingDelta.y + deltaY };
 
+      scrollTrigger = triggerOf(e, scrollTrigger ? scrollTrigger.from : undefined) || scrollTrigger;
       if (scrollTimer) clearTimeout(scrollTimer);
       if (scrollMutationObserver) scrollMutationObserver.disconnect();
       newContentDetected = false;
@@ -972,18 +1326,21 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
         // Emit if: a non-window scrollable container, or new content loaded (infinite scroll)
         if (pendingScrollable || newContentDetected) {
-          const { selector, frameChain } = pendingScrollable
+          const { selector, frameChain, target: recordedTarget } = pendingScrollable
             ? getBest(pendingScrollable)
             : { selector: null, frameChain: [] };
           sendEvent({
             type: 'scroll',
             scrollableSelector: selector,
             frameChain,
+            target: recordedTarget,
             deltaX: Math.round(pendingDelta.x),
-            deltaY: Math.round(pendingDelta.y)
+            deltaY: Math.round(pendingDelta.y),
+            trigger: scrollTrigger || undefined
           });
         }
         pendingDelta = { x: 0, y: 0 };
+        scrollTrigger = null;
         pendingScrollable = null;
       }, 300);
     }, { capture: true, passive: true });

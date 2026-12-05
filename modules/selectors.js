@@ -150,7 +150,9 @@ const SelectorEngine = (() => {
   }
 
   /**
-   * Get CSS nth-child position of element among its siblings.
+   * Get the position of an element among its siblings OF THE SAME TAG (1-based).
+   * This is :nth-of-type() semantics — selectors built from it must use :nth-of-type,
+   * not :nth-child (which counts siblings of every tag).
    * @param {Element} el
    * @returns {number}
    */
@@ -343,12 +345,12 @@ const SelectorEngine = (() => {
     // ── Tag name only (score 10) ──────────────────────────────────────────────
     candidates.push({ selector: tag, score: 10 });
 
-    // ── nth-child positional fallback (score 5) ───────────────────────────────
+    // ── nth-of-type positional fallback (score 5) ─────────────────────────────
     const nth = getNthChild(el);
     const parentTag = el.parentElement ? el.parentElement.tagName.toLowerCase() : '';
     if (parentTag) {
       candidates.push({
-        selector: `${parentTag} > ${tag}:nth-child(${nth})`,
+        selector: `${parentTag} > ${tag}:nth-of-type(${nth})`,
         score: 5
       });
     }
@@ -377,7 +379,7 @@ const SelectorEngine = (() => {
         break;
       }
 
-      parts.unshift(`${tag}:nth-child(${nth})`);
+      parts.unshift(`${tag}:nth-of-type(${nth})`);
       current = current.parentElement;
       depth++;
     }
@@ -407,21 +409,35 @@ const SelectorEngine = (() => {
     const parts = [];
     let current = el;
 
+    // One segment per shadow boundary: each element is located inside its own root.
+    // (Previously every intermediate host was emitted twice for nested shadow roots.)
     while (true) {
       const rootNode = current.getRootNode();
       if (!(rootNode instanceof ShadowRoot)) break;
-
-      const host = rootNode.host;
-      const innerSel = buildBestSelectorForRoot(current, rootNode);
-      parts.unshift(innerSel);
-
-      const hostSel = buildBestSelectorForRoot(host, host.getRootNode() instanceof ShadowRoot ? host.getRootNode() : document);
-      parts.unshift(hostSel);
-
-      current = host;
+      parts.unshift(buildBestSelectorForRoot(current, rootNode));
+      current = rootNode.host;
     }
+    if (parts.length === 0) return null;
 
-    return parts.length >= 2 ? parts.join(' >>> ') : null;
+    // `current` is now the outermost host, which lives in the document.
+    parts.unshift(buildBestSelectorForRoot(current, document));
+    return parts.join(' >>> ');
+  }
+
+  /**
+   * Score of the selector actually chosen by buildBestSelectorForRoot.
+   * A scoped selector ("#ancestor candidate") keeps its candidate's score;
+   * the positional fallback scores 5.
+   * @param {string} selector
+   * @param {Array<{selector:string, score:number}>} candidates
+   * @returns {number}
+   */
+  function scoreOfChosen(selector, candidates) {
+    const exact = candidates.find(c => c.selector === selector);
+    if (exact) return exact.score;
+    const scoped = candidates.find(c => selector.endsWith(' ' + c.selector));
+    if (scoped) return scoped.score;
+    return 5;
   }
 
   /**
@@ -491,6 +507,9 @@ const SelectorEngine = (() => {
   return {
     scopedQuerySelectorAll,
 
+    /** Selector chain of the iframes that contain this frame (empty in the top frame). */
+    getFrameChain,
+
     /**
      * Get the single best selector for an element.
      * @param {Element} element
@@ -510,9 +529,9 @@ const SelectorEngine = (() => {
         : (context || document);
 
       const selector = buildBestSelectorForRoot(element, root);
-      const candidates = buildCandidates(element, root);
-      candidates.sort((a, b) => b.score - a.score);
-      const score = candidates.length > 0 ? candidates[0].score : 5;
+      // Report the score of the selector that was chosen, not of the best candidate:
+      // otherwise a positional fallback would show as green in the overlay.
+      const score = scoreOfChosen(selector, buildCandidates(element, root));
 
       return { selector, score, frameChain };
     },
@@ -588,7 +607,7 @@ const SelectorEngine = (() => {
         else if (selector.includes('placeholder=')) score = 65;
         else if (selector.includes('aria-owns=')) score = 65;
         else if (selector.startsWith('.')) score = 30;
-        else if (selector.includes('nth-child')) score = 5;
+        else if (selector.includes('nth-child') || selector.includes('nth-of-type')) score = 5;
         else score = 10;
 
         if (!unique && count > 1) score = Math.floor(score * 0.5);

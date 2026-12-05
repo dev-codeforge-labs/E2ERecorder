@@ -41,6 +41,18 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   const codeOutput    = document.getElementById('code-output');
   const btnCopy       = document.getElementById('btn-copy');
   const btnDownload   = document.getElementById('btn-download');
+  const btnExportBundle = document.getElementById('btn-export-bundle');
+  const variablesList = document.getElementById('variables-list');
+  const authRole = document.getElementById('auth-role');
+  const authStrategy = document.getElementById('auth-strategy');
+  const authOnMissing = document.getElementById('auth-onmissing');
+  const lifecycleCreates = document.getElementById('lifecycle-creates');
+  const lifecycleCleanup = document.getElementById('lifecycle-cleanup');
+  const lifecycleDeletable = document.getElementById('lifecycle-deletable');
+  const setupSummary = document.getElementById('test-setup-summary');
+  const testTitleInput = document.getElementById('test-title');
+  const testIntentInput = document.getElementById('test-intent');
+  const bundleStatus  = document.getElementById('bundle-status');
   const copyConfirm   = document.getElementById('copy-confirm');
   const togglePom     = document.getElementById('toggle-pom');
   const toggleA11y    = document.getElementById('toggle-a11y');
@@ -158,8 +170,20 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
   // ─── Render ────────────────────────────────────────────────────────────────
 
+  let renderAfterBlur = false;
+
   function render() {
     if (!recorderState) return;
+    // Not while the user is typing in a checkpoint's settings (kind, label): rebuilding the card
+    // would drop what is being typed. Render once the field loses focus instead.
+    const typing = document.activeElement;
+    if (typing && typing.closest && typing.closest('.checkpoint-settings')) {
+      if (!renderAfterBlur) {
+        renderAfterBlur = true;
+        typing.addEventListener('blur', () => { renderAfterBlur = false; render(); }, { once: true });
+      }
+      return;
+    }
     const { isRecording, isAssertionMode, events, suggestedAssertions, tabs } = recorderState;
 
     // Status dot
@@ -180,7 +204,7 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     // Status text
     if (isRecording && isAssertionMode) {
-      statusText.textContent = 'Assertion mode — click elements to add checks';
+      statusText.textContent = 'Assertion mode — click: check it; Shift+click: check that it goes away';
     } else if (isRecording) {
       statusText.textContent = `Recording… (${events.length} event${events.length !== 1 ? 's' : ''})`;
     } else {
@@ -201,12 +225,193 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     editorToolbar.style.display = hasCandidates ? '' : 'none';
 
     // Export section
+    const meta = recorderState.testMeta || {};
+    const auth = recorderState.authenticatedAs || {};
+    const life = recorderState.lifecycleSettings || {};
+    if (document.activeElement !== authRole) authRole.value = auth.role || '';
+    // A control the user is on keeps what they chose: the broadcast being rendered may predate
+    // their change (found by repeating the extension check).
+    const setIfIdle = (el, value) => { if (document.activeElement !== el) el.value = value; };
+    setIfIdle(authStrategy, auth.strategy || 'storageState');
+    setIfIdle(authOnMissing, auth.onMissing || 'fail');
+    setIfIdle(lifecycleCreates, (life.creates || []).join(', '));
+    setIfIdle(lifecycleCleanup, life.cleanup || '');
+    setIfIdle(lifecycleDeletable, life.deletable === undefined ? '' : String(life.deletable));
+    if (document.activeElement !== testTitleInput) testTitleInput.value = meta.title || '';
+    if (document.activeElement !== testIntentInput) testIntentInput.value = meta.intent || '';
     if (!isRecording && events.length > 0) {
       exportSection.style.display = '';
+      refreshVariables();
+      refreshTestSetup();
       recompileCode();
     } else {
       exportSection.style.display = isRecording ? 'none' : '';
     }
+  }
+
+  // ─── Variables (E2EForge bundle, plan task 2.3.3) ──────────────────────────
+  // The list is what the bundle would declare; every decision is stored by recorded value in
+  // state.variableOverrides, so it survives re-recording of nothing and re-export of everything.
+
+  const GENERATOR_TYPES = ['uniqueText', 'email', 'phone', 'nif', 'nie', 'cif', 'iban', 'postalCode', 'number', 'date', 'uuid'];
+  const KIND_LABELS = {
+    generated: 'Generated: a new value each run',
+    literal: 'Reference data: kept as recorded',
+    ignore: 'Not a variable',
+    captured: 'Captured from the server',
+    ignored: 'Not a variable'
+  };
+  let variablesTimer = null;
+  let setupTimer = null;
+
+  // What the requests show the test creates, and the preconditions that will be declared.
+  function refreshTestSetup() {
+    clearTimeout(setupTimer);
+    setupTimer = setTimeout(async () => {
+      const res = await sendMsg({ type: 'PREVIEW_TEST' });
+      if (!res || !res.ok) return;
+      const detected = res.test.detected;
+      lifecycleCreates.placeholder = detected ? 'detected: ' + detected.creates.join(', ') : 'nothing detected from the requests';
+      const pre = res.test.preconditions.map((p) => p.description + (p.onMissing ? ' (' + p.onMissing + ' if missing)' : ''));
+      const life = res.test.lifecycle;
+      setupSummary.textContent = '';
+      for (const line of [
+        life ? 'Creates ' + life.creates.join(', ') + '; cleanup: ' + life.cleanup + (life.deletable === false ? '; not deletable' : '') : 'Creates no records.',
+        pre.length ? 'Preconditions: ' + pre.join('; ') : 'No preconditions.'
+      ]) {
+        const div = document.createElement('span');
+        div.className = 'setup-summary-line';
+        div.textContent = line;
+        setupSummary.appendChild(div);
+      }
+    }, 50);
+  }
+
+  function setVariableOverride(key, override) {
+    return sendMsg({ type: 'SET_VARIABLE_OVERRIDE', key, override });
+  }
+
+  function currentOverride(key) {
+    const all = (recorderState && recorderState.variableOverrides) || {};
+    return all[key] || {};
+  }
+
+  function refreshVariables() {
+    // Not while the user is typing in the list: STATE_UPDATED would rebuild it under their cursor.
+    if (variablesList.contains(document.activeElement)) return;
+    clearTimeout(variablesTimer);
+    variablesTimer = setTimeout(async () => {
+      const res = await sendMsg({ type: 'PREVIEW_VARIABLES' });
+      if (!res || !res.ok) return;
+      renderVariables(res.rows || []);
+    }, 50);
+  }
+
+  function renderVariables(rows) {
+    variablesList.textContent = '';
+    if (rows.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'variables-empty';
+      empty.textContent = 'No variables yet. A typed value used again later becomes one automatically; mark any other from a step\'s ⚙ panel.';
+      variablesList.appendChild(empty);
+      return;
+    }
+    for (const row of rows) variablesList.appendChild(buildVariableRow(row));
+  }
+
+  function buildVariableRow(row) {
+    const el = document.createElement('div');
+    el.className = `variable-row variable-${row.kind}`;
+    el.dataset.key = row.key;
+
+    const name = document.createElement('input');
+    name.type = 'text';
+    name.className = 'variable-name';
+    name.value = row.name;
+    name.disabled = row.kind === 'ignored';
+    name.title = 'Variable name (letters, digits, underscore)';
+    name.addEventListener('change', async () => {
+      const value = name.value.trim();
+      if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value)) { name.value = row.name; return; }
+      await setVariableOverride(row.key, { name: value });
+      refreshVariables();
+    });
+
+    const detail = document.createElement('span');
+    detail.className = 'variable-value';
+    detail.textContent = row.kind === 'secret' ? '(secret)' : (row.value || '');
+    detail.title = row.kind === 'secret' ? 'Never stored: read from the environment' : (row.value || '');
+
+    const kind = document.createElement('select');
+    kind.className = 'variable-kind';
+    const options = row.kind === 'secret' ? ['secret'] : row.kind === 'captured' ? ['captured', 'ignore'] : ['generated', 'literal', 'ignore'];
+    for (const k of options) {
+      const o = document.createElement('option');
+      o.value = k;
+      o.textContent = k === 'secret' ? 'Secret: read from the environment' : (KIND_LABELS[k] || k);
+      kind.appendChild(o);
+    }
+    kind.value = row.kind === 'ignored' ? 'ignore' : row.kind;
+    kind.disabled = row.kind === 'secret';
+    kind.addEventListener('change', async () => {
+      await setVariableOverride(row.key, { kind: kind.value === 'captured' ? null : kind.value });
+      refreshVariables();
+    });
+
+    el.appendChild(name);
+    el.appendChild(detail);
+    el.appendChild(kind);
+
+    if (row.kind === 'generated') {
+      const gen = document.createElement('select');
+      gen.className = 'variable-generator';
+      gen.title = 'How a fresh value is produced';
+      for (const g of GENERATOR_TYPES) {
+        const o = document.createElement('option');
+        o.value = g;
+        o.textContent = g;
+        gen.appendChild(o);
+      }
+      gen.value = row.generator || 'uniqueText';
+      gen.addEventListener('change', async () => {
+        await setVariableOverride(row.key, { kind: 'generated', generator: gen.value });
+        refreshVariables();
+      });
+      el.appendChild(gen);
+    }
+    if (row.kind === 'literal') {
+      const pre = document.createElement('select');
+      pre.className = 'variable-precondition';
+      pre.title = 'What the runner does when this option is no longer in the list';
+      for (const [v, text] of [['skip', 'If missing: skip the test'], ['fail', 'If missing: fail'], ['off', 'No check']]) {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = text;
+        pre.appendChild(o);
+      }
+      pre.value = row.precondition || 'skip';
+      pre.addEventListener('change', async () => {
+        await setVariableOverride(row.key, { precondition: pre.value });
+        refreshVariables();
+        refreshTestSetup();
+      });
+      el.appendChild(pre);
+    }
+    if (row.kind === 'secret') {
+      const env = document.createElement('input');
+      env.type = 'text';
+      env.className = 'variable-env';
+      env.value = row.env || '';
+      env.title = 'Environment variable that holds the value';
+      env.addEventListener('change', async () => {
+        const value = env.value.trim();
+        if (!/^[A-Z][A-Z0-9_]*$/.test(value)) { env.value = row.env || ''; return; }
+        await setVariableOverride(row.key, { env: value });
+        refreshVariables();
+      });
+      el.appendChild(env);
+    }
+    return el;
   }
 
   // ─── Event list rendering ──────────────────────────────────────────────────
@@ -304,9 +509,10 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     const candidates = event.selectorCandidates || [];
     const candBtn = document.createElement('button');
     candBtn.className = 'btn-candidates';
-    candBtn.title = `${candidates.length} selector candidate(s) — click to inspect`;
-    candBtn.textContent = `⚙ ${candidates.length}`;
-    candBtn.style.display = candidates.length > 0 ? '' : 'none';
+    candBtn.title = candidates.length > 0
+      ? `${candidates.length} selector candidate(s), intent text — click to inspect and edit`
+      : 'Edit the intent text of this step';
+    candBtn.textContent = candidates.length > 0 ? `⚙ ${candidates.length}` : '⚙';
     candBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       const existing = row.nextElementSibling;
@@ -479,16 +685,11 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     const extractBtn = document.createElement('button');
     extractBtn.className = 'btn-extract';
-    extractBtn.textContent = 'Extract as variable';
-    extractBtn.addEventListener('click', () => {
-      const varName = isEmail ? 'userEmail' : 'userPhone';
-      // Update value to use a placeholder variable name comment
-      sendMsg({
-        type: 'UPDATE_EVENT_SELECTOR',
-        eventId: event.id,
-        selector: event.selector // Keep selector, just notify user
-      });
-      hint.textContent = `✓ Use variable: ${varName} = "${val}"`;
+    extractBtn.textContent = 'Make it a variable';
+    extractBtn.title = 'A new value (of the same kind) is generated on each run of the exported test';
+    extractBtn.addEventListener('click', async () => {
+      await setVariableOverride(val.trim(), { kind: 'generated' });
+      hint.textContent = '✓ Marked as a variable (see the Variables list after stopping)';
       extractBtn.remove();
     });
 
@@ -499,14 +700,47 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
   /**
    * Build an assertion card element.
    */
+  const CHECKPOINT_KINDS = {
+    elementVisible: ['visible', 'hidden', 'text', 'value', 'ariaSnapshot', 'count'],
+    elementHidden: ['hidden', 'visible', 'text', 'value', 'ariaSnapshot', 'count'],
+    modalVisible: ['visible', 'text', 'ariaSnapshot'],
+    urlChanged: ['url']
+  };
+  const CHECKPOINT_LABELS = {
+    visible: 'Is visible',
+    hidden: 'Is not visible',
+    gone: 'Goes away',
+    text: 'Text',
+    value: 'Field value',
+    ariaSnapshot: 'Structure (ARIA)',
+    count: 'Number of items',
+    url: 'Page address'
+  };
+
+  const SCOPE_LABELS = {
+    createdData: 'Shows only data this test creates',
+    static: 'Fixed content',
+    mixed: 'Also shows records that existed before',
+    preexisting: 'Shows records that existed before'
+  };
+  const WARNING_LABELS = {
+    containsPreexistingData: 'may differ between runs',
+    volatileContent: 'has dates or counters',
+    largeRegion: 'large region',
+    noSemanticLocator: 'fragile locator'
+  };
+
   function buildAssertionCard(assertion) {
     const card = document.createElement('div');
     card.className = `assertion-card ${assertionStatusClass(assertion.accepted)}${assertion.disabled ? ' assertion-card--disabled' : ''}`;
     card.dataset.assertionId = assertion.id;
 
+    // "Assert gone" (E2EForge): marked while the element was there; a `hidden` checkpoint after
+    // the step it went away after (the recorder links it once the element is gone).
+    const gone = assertion.watch === 'gone';
     const typeBadge = document.createElement('span');
     typeBadge.className = 'assertion-type';
-    typeBadge.textContent = formatAssertionType(assertion.type);
+    typeBadge.textContent = gone ? 'gone' : formatAssertionType(assertion.type);
 
     const details = document.createElement('span');
     details.className = 'assertion-details';
@@ -539,6 +773,92 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
 
     card.appendChild(typeBadge);
     card.appendChild(details);
+
+    // E2EForge checkpoint (plan task 2.4.2): what to compare, and where. Only for assertions the
+    // bundle can express; a discarded one needs no settings.
+    const kinds = gone ? ['hidden'] : CHECKPOINT_KINDS[assertion.type];
+    if (gone && assertion.accepted !== false) {
+      const status = document.createElement('div');
+      status.className = 'gone-status';
+      if (typeof assertion.goneAt !== 'number') {
+        status.textContent = 'Waiting for it to go away (do the steps that remove it)';
+        status.classList.add('gone-waiting');
+      } else {
+        status.textContent = 'Went away after the step above';
+      }
+      if (assertion.shownAtMark === 0) {
+        status.textContent += ' — its locator finds nothing even now: this check could never fail';
+        status.classList.add('scope-warn');
+      }
+      card.appendChild(status);
+    }
+    if (kinds && assertion.accepted !== false) {
+      const cp = document.createElement('div');
+      cp.className = 'checkpoint-settings';
+      const kindSelect = document.createElement('select');
+      kindSelect.className = 'checkpoint-kind';
+      kindSelect.title = 'What the exported test checks in this region (the expected value is captured later by E2EForge)';
+      for (const k of kinds) {
+        const o = document.createElement('option');
+        o.value = k;
+        o.textContent = (gone ? CHECKPOINT_LABELS.gone : CHECKPOINT_LABELS[k]) || k;
+        kindSelect.appendChild(o);
+      }
+      kindSelect.value = (assertion.checkpoint && kinds.includes(assertion.checkpoint.kind)) ? assertion.checkpoint.kind : kinds[0];
+      kindSelect.addEventListener('change', () => {
+        suppressNextStateRender = true; // keep the label being typed next
+        sendMsg({ type: 'UPDATE_ASSERTION', assertionId: assertion.id, kind: kindSelect.value });
+      });
+      const label = document.createElement('input');
+      label.type = 'text';
+      label.className = 'checkpoint-label';
+      label.maxLength = 120;
+      label.placeholder = 'Name in the report (optional)';
+      label.value = (assertion.checkpoint && assertion.checkpoint.label) || '';
+      label.addEventListener('change', () => {
+        suppressNextStateRender = true;
+        sendMsg({ type: 'UPDATE_ASSERTION', assertionId: assertion.id, label: label.value });
+      });
+      cp.appendChild(kindSelect);
+      cp.appendChild(label);
+      if (assertion.selector && !gone) {
+        const widen = document.createElement('button');
+        widen.className = 'btn-widen';
+        widen.textContent = '▲ Parent';
+        widen.title = 'Use the parent element as the region (needs the page open)';
+        widen.addEventListener('click', async () => {
+          widen.disabled = true;
+          const res = await sendMsg({ type: 'WIDEN_ASSERTION_REGION', assertionId: assertion.id });
+          widen.disabled = false;
+          if (!res || !res.ok) {
+            widen.textContent = (res && res.error) || 'Failed';
+            setTimeout(() => { widen.textContent = '▲ Parent'; }, 2000);
+          }
+        });
+        cp.appendChild(widen);
+      }
+      card.appendChild(cp);
+    }
+
+    // The data the region depends on (E2EForge scopeData): created by the test, static UI, or also
+    // records that existed before. Filled in once the bundle can say.
+    if (kinds && assertion.accepted !== false) {
+      const badge = document.createElement('div');
+      badge.className = 'scope-badge';
+      badge.style.display = 'none';
+      card.appendChild(badge);
+      sendMsg({ type: 'PREVIEW_CHECKPOINTS' }).then((res) => {
+        const row = res && res.ok && (res.rows || []).find((r) => r.assertionId === assertion.id);
+        if (!row) return;
+        const text = SCOPE_LABELS[row.scopeData] || row.scopeData;
+        badge.textContent = text + (row.warnings.length ? ' — ' + row.warnings.map((w) => WARNING_LABELS[w] || w).join(', ') : '');
+        if (row.suggestion) badge.title = row.suggestion;
+        badge.dataset.scopeData = row.scopeData;
+        badge.classList.toggle('scope-warn', row.scopeData === 'mixed' || row.scopeData === 'preexisting');
+        badge.style.display = '';
+      });
+    }
+
     card.appendChild(actions);
     return card;
   }
@@ -748,6 +1068,59 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
     header.className = 'candidates-header';
     header.innerHTML = '<span>Selector candidates</span><span class="candidates-hint">Test each one against the active tab, then choose which to use.</span>';
     panel.appendChild(header);
+
+    // Intent text of the step (E2EForge bundle): empty = generated from the step.
+    const intentSection = document.createElement('div');
+    Object.assign(intentSection.style, { borderBottom: '1px solid var(--border)', paddingBottom: '8px', marginBottom: '8px' });
+    const intentLabel = document.createElement('div');
+    Object.assign(intentLabel.style, { fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '4px' });
+    intentLabel.textContent = 'Intent (what this step does):';
+    const intentInput = document.createElement('input');
+    intentInput.type = 'text';
+    intentInput.maxLength = 300;
+    intentInput.className = 'intent-input';
+    intentInput.value = event.intent || '';
+    intentInput.placeholder = 'Generated from the step';
+    Object.assign(intentInput.style, { width: '100%', padding: '6px 8px', border: '1px solid var(--border)', borderRadius: '4px', fontSize: '11px', boxSizing: 'border-box', background: 'var(--bg-base)', color: 'var(--text-primary)' });
+    sendMsg({ type: 'PREVIEW_INTENTS' }).then((r) => {
+      if (r && r.ok && r.intents && r.intents[event.id]) intentInput.placeholder = r.intents[event.id];
+    });
+    intentInput.addEventListener('change', async () => {
+      suppressNextStateRender = true;
+      await sendMsg({ type: 'UPDATE_EVENT_INTENT', eventId: event.id, intent: intentInput.value });
+      event.intent = intentInput.value.trim() || undefined;
+    });
+    intentSection.appendChild(intentLabel);
+    intentSection.appendChild(intentInput);
+    panel.appendChild(intentSection);
+
+    // What the value is for the exported test (E2EForge bundle, plan task 2.3.3)
+    if ((event.type === 'fill' || event.type === 'selectOption') && !event.masked && (event.value || '').trim()) {
+      // The identity of a chosen option is its visible label (what the binding uses), of a typed value the text.
+      const chosen = event.type === 'selectOption' && event.selections && event.selections[0] && event.selections[0].label;
+      const key = (chosen || event.value).trim();
+      const role = document.createElement('div');
+      Object.assign(role.style, { borderBottom: '1px solid var(--border)', paddingBottom: '8px', marginBottom: '8px' });
+      const roleLabel = document.createElement('div');
+      Object.assign(roleLabel.style, { fontSize: '12px', fontWeight: 'bold', color: 'var(--text-muted)', marginBottom: '4px' });
+      roleLabel.textContent = 'This value in the exported test:';
+      const roleSelect = document.createElement('select');
+      roleSelect.className = 'value-role';
+      for (const [v, text] of [['', 'Automatic (a variable only when used again later)'], ['generated', KIND_LABELS.generated], ['literal', KIND_LABELS.literal], ['ignore', KIND_LABELS.ignore]]) {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = text;
+        roleSelect.appendChild(o);
+      }
+      roleSelect.value = currentOverride(key).kind || '';
+      roleSelect.addEventListener('change', async () => {
+        suppressNextStateRender = true;
+        await setVariableOverride(key, { kind: roleSelect.value || null });
+      });
+      role.appendChild(roleLabel);
+      role.appendChild(roleSelect);
+      panel.appendChild(role);
+    }
 
     // Value editor section (for fill, selectOption, fileUpload events)
     if (event.type === 'fill' || event.type === 'selectOption' || event.type === 'fileUpload') {
@@ -1063,6 +1436,37 @@ if (typeof browser === 'undefined') { var browser = chrome; } // eslint-disable-
         codeOutput.select();
         document.execCommand('copy');
       }
+    });
+
+    // Preconditions and data lifecycle of the exported test (E2EForge bundle, plan task 2.4.4).
+    authRole.addEventListener('change', () => sendMsg({ type: 'SET_AUTH', role: authRole.value }));
+    authStrategy.addEventListener('change', () => sendMsg({ type: 'SET_AUTH', strategy: authStrategy.value }));
+    authOnMissing.addEventListener('change', () => sendMsg({ type: 'SET_AUTH', onMissing: authOnMissing.value }));
+    lifecycleCreates.addEventListener('change', () => sendMsg({ type: 'SET_LIFECYCLE', creates: lifecycleCreates.value.split(',') }));
+    lifecycleCleanup.addEventListener('change', () => sendMsg({ type: 'SET_LIFECYCLE', cleanup: lifecycleCleanup.value || null }));
+    lifecycleDeletable.addEventListener('change', () => sendMsg({ type: 'SET_LIFECYCLE', deletable: lifecycleDeletable.value === '' ? null : lifecycleDeletable.value === 'true' }));
+
+    // Title and intent of the exported test (E2EForge bundle): saved as typed.
+    testTitleInput.addEventListener('change', () => sendMsg({ type: 'SET_TEST_META', title: testTitleInput.value }));
+    testIntentInput.addEventListener('change', () => sendMsg({ type: 'SET_TEST_META', intent: testIntentInput.value }));
+
+    // Export the recording as an E2EForge bundle v1 (JSON)
+    btnExportBundle.addEventListener('click', async () => {
+      const show = (text) => {
+        bundleStatus.textContent = text;
+        bundleStatus.style.display = 'inline';
+        setTimeout(() => { bundleStatus.style.display = 'none'; }, 6000);
+      };
+      const res = await sendMsg({ type: 'EXPORT_BUNDLE' });
+      if (!res || !res.ok) { show('Export failed: ' + ((res && res.error) || 'no response')); return; }
+      await sendMsg({
+        type: 'DOWNLOAD_FILE',
+        filename: 'e2e-bundle.json',
+        content: JSON.stringify(res.bundle, null, 2),
+        mimeType: 'application/json'
+      });
+      const notes = (res.warnings || []).length + (res.issues || []).length;
+      show(notes ? 'Bundle saved with ' + notes + ' note(s): ' + [...res.issues, ...res.warnings].join(' | ') : 'Bundle saved');
     });
 
     // Download code

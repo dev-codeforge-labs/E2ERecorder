@@ -127,6 +127,8 @@ The popup has two main panels accessible via the tab bar at the top:
 
 Password fields and inputs whose `name`, `id`, or `aria-label` match patterns like `password`, `passwd`, `secret`, `token`, `api_key`, or `cvv` (plus credit-card and SSN patterns) are **automatically masked**. The recorded value is replaced with `ENV_SECRET_PARAM`. The real value is never stored anywhere.
 
+URLs are masked too: a token in a query string or in an OAuth fragment (`?access_token=…`, `#id_token=…`), a secret path segment (`/reset/<token>`) and `user:password@` are replaced with `ENV_SECRET_PARAM` in recorded navigations, assertions and logs. Ordinary parameters and ids are kept. A replay or an exported test that navigates to such a URL needs the real value put back by hand. The check is a heuristic: review a recording before sharing it.
+
 ---
 
 ## 5. Selectors and the Traffic-Light Overlay
@@ -143,7 +145,7 @@ The selector engine prioritises attributes in this order:
 
 ```
 data-testid / data-cy  →  id  →  aria-label  →  role  →  name
-→  placeholder  →  visible text  →  class  →  tag  →  nth-child
+→  placeholder  →  visible text  →  class  →  tag  →  nth-of-type
 ```
 
 Selectors containing numeric hashes, `css-`, `Mui`, `chakra-`, `ng-`, or `star-` patterns are penalised as unstable.
@@ -298,6 +300,17 @@ Each suggestion card shows **✓ Accept** and **✕ Discard** buttons:
 1. Press **✦ Assertion Mode** (the button turns active/highlighted).
 2. Click any element on the page — instead of recording a click event, a suggestion card is created for that element.
 3. Press **✦ Assertion Mode** again to return to normal recording.
+
+**Check that something goes away.** A delete or a deactivation removes the element it acts on, so
+there is nothing left to click for a check afterwards. Mark it before: in Assertion Mode,
+**Shift+click** the element (for a table row, the cell with the record's name), leave Assertion
+Mode and do the steps that remove it. The card says "Waiting for it to go away" until the element
+is gone; it then moves under the step after which it went away, as a "Goes away" check (`hidden`
+in the E2EForge bundle). It counts as gone when its locator finds no visible element on the page,
+also after a full page load, and it must stay gone for a second (a list that redraws itself takes
+its rows away for a moment). A mark that never goes away is left out of the export, with a
+warning. If the card warns that its locator finds nothing even now, the check could never fail:
+mark another element.
 
 ---
 
