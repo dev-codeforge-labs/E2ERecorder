@@ -19,7 +19,7 @@
 <body>
 
 <h1>E2E Recorder v2 &mdash; Privacy Policy</h1>
-<p class="last-updated">Last updated: November 2026 &nbsp;|&nbsp; Version 2.0.1 + unreleased changes (marked below)</p>
+<p class="last-updated">Last updated: December 2026 &nbsp;|&nbsp; Version 2.0.4 (changes since 2.0.2 are marked below)</p>
 
 <p>
   <span class="badge">100% Local</span> &nbsp;
@@ -43,9 +43,9 @@
   <li>The URL of the active tab (to generate <code>navigate</code> events)</li>
   <li>DOM attributes of elements you click, type into, or hover over (to compute CSS selectors)</li>
   <li>Text values you type into form fields (stored locally to generate test scripts)</li>
-  <li><em>(Unreleased)</em> A description of each element you interact with, used to find it again reliably: role, accessible name, visible text, label, placeholder, a short list of allow-listed attributes (id, name, type, <code>data-testid</code>, <code>href</code> without query or fragment, <code>aria-*</code>), its position among siblings and the names of the containers around it. <strong>Field values are never part of this description.</strong></li>
-  <li><em>(Unreleased)</em> The network requests the page makes while you record (<code>fetch</code> and XMLHttpRequest): method, path, status code, duration and the <strong>shape</strong> of JSON bodies (field names and types, never values). For id-like fields of a response only their position and a salted one-way hash are kept, never the value. Bodies, headers and cookies are never stored.</li>
-  <li><em>(Unreleased)</em> Timing data that links each step to the requests it caused. It contains no page content.</li>
+  <li><em>(New in 2.0.3)</em> A description of each element you interact with, used to find it again reliably: role, accessible name, visible text, label, placeholder, a short list of allow-listed attributes (id, name, type, <code>data-testid</code>, <code>href</code> without query or fragment, <code>aria-*</code>), its position among siblings and the names of the containers around it. <strong>Field values are never part of this description.</strong></li>
+  <li><em>(New in 2.0.3)</em> The network requests the page makes while you record (<code>fetch</code> and XMLHttpRequest): method, path, status code, duration and the <strong>shape</strong> of JSON bodies (field names and types, never values). For id-like fields of a response only their position and a salted one-way hash are kept, never the value. Bodies, headers and cookies are never stored.</li>
+  <li><em>(New in 2.0.3)</em> Timing data that links each step to the requests it caused. It contains no page content.</li>
 </ul>
 <p>
   When recording is <strong>not active</strong>, the content script is present in the page
@@ -64,8 +64,8 @@
   <tr><td>Recorded events (clicks, fills, navigations)</td><td>browser.storage.local</td><td>Never</td></tr>
   <tr><td>CSS selectors</td><td>browser.storage.local</td><td>Never</td></tr>
   <tr><td>Typed text values (including masked passwords)</td><td>browser.storage.local</td><td>Never</td></tr>
-  <tr><td><em>(Unreleased)</em> Element descriptions (role, name, text, allow-listed attributes)</td><td>browser.storage.local</td><td>Never</td></tr>
-  <tr><td><em>(Unreleased)</em> Network request records (method, path, status, JSON shapes)</td><td>browser.storage.local</td><td>Never</td></tr>
+  <tr><td><em>(New in 2.0.3)</em> Element descriptions (role, name, text, allow-listed attributes)</td><td>browser.storage.local</td><td>Never</td></tr>
+  <tr><td><em>(New in 2.0.3)</em> Network request records (method, path, status, JSON shapes)</td><td>browser.storage.local</td><td>Never</td></tr>
   <tr><td>Generated test code (Playwright, Cypress, Selenium)</td><td>browser.storage.local</td><td>Never</td></tr>
   <tr><td>Extension debug logs</td><td>browser.storage.local</td><td>Never</td></tr>
   <tr><td>Downloaded test files (via &ldquo;Download&rdquo; button)</td><td>Your local filesystem</td><td>Never</td></tr>
@@ -83,7 +83,7 @@
 </p>
 <h3>URLs</h3>
 <p>
-  <em>(Unreleased)</em> Every URL the extension stores (the start URL, navigations,
+  <em>(New in 2.0.3)</em> Every URL the extension stores (the start URL, navigations,
   single-page-app route changes, assertions, links in element descriptions, request paths
   and log lines) is checked for secrets first. These are replaced with
   <code>ENV_SECRET_PARAM</code>:
@@ -105,10 +105,8 @@
 <table>
   <tr><th>Permission</th><th>Reason</th></tr>
   <tr><td><code>storage</code></td><td>Store recording state in browser.storage.local</td></tr>
-  <tr><td><code>activeTab</code></td><td>Read the URL of the current tab when starting a recording</td></tr>
   <tr><td><code>tabs</code></td><td>Detect when new tabs open during a multi-tab recording session</td></tr>
   <tr><td><code>webNavigation</code></td><td>Record single-page-app route changes (History API pushState/replaceState and hash navigation) that do not cause a full page load. Active only during a recording session</td></tr>
-  <tr><td><code>scripting</code></td><td>Inject the content script into pages when needed</td></tr>
   <tr><td><code>downloads</code></td><td>Save generated test files to your local filesystem via the Download button</td></tr>
   <tr><td><code>&lt;all_urls&gt;</code></td><td>The extension must be able to record interactions on any website the user chooses to test. Without this permission the extension cannot inject the capture script.</td></tr>
 </table>
