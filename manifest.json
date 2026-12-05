@@ -1,12 +1,10 @@
 {
   "manifest_version": 3,
   "name": "E2E Recorder v2",
-  "version": "2.0.2",
+  "version": "2.0.4",
   "description": "Record browser interactions and export them as Playwright, Cypress, or Selenium test scripts.",
   "permissions": [
     "storage",
-    "activeTab",
-    "scripting",
     "downloads",
     "tabs",
     "webNavigation"

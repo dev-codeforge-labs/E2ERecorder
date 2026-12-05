@@ -1,6 +1,6 @@
 # E2E Recorder v2 — User Guide
 
-**Version 2.0.2 · Works on Firefox 109+ and Chrome/Edge 88+**
+**Version 2.0.4 · Works on Firefox 109+ and Chrome/Edge 88+**
 
 E2E Recorder v2 captures your browser interactions and converts them into production-ready automated test scripts for **Playwright**, **Cypress**, and **Selenium** — no AI, no cloud, no external dependencies.
 

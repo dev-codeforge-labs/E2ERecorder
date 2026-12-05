@@ -1,9 +1,9 @@
 # E2E Recorder v2 — Technical Specification
 
-**Version:** 2.0.2  
+**Version:** 2.0.4  
 **Platforms:** Firefox 109+ (MV3, classic background scripts) · Chrome/Edge 88+ (MV3, service worker)  
 **Language:** JavaScript ES2020+ (no transpilation, no bundler, no external runtime dependencies)  
-**Last updated:** July 2026
+**Last updated:** December 2026
 
 ---
 
@@ -91,8 +91,8 @@ E2ERecorder/
 {
   "manifest_version": 3,
   "name": "E2E Recorder v2",
-  "version": "2.0.0",
-  "permissions": ["storage", "activeTab", "scripting", "downloads", "tabs", "webNavigation"],
+  "version": "2.0.4",
+  "permissions": ["storage", "downloads", "tabs", "webNavigation"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "scripts": ["modules/state-store.js", "background.js"]
@@ -148,8 +148,6 @@ if (typeof StateStore === 'undefined') {
 | Permission | Required for |
 |------------|-------------|
 | `storage` | `browser.storage.local` — single source of truth for all session state |
-| `activeTab` | Reading the current tab URL when the user starts recording |
-| `scripting` | Injecting the content script programmatically for the replay feature |
 | `downloads` | Saving generated test files to disk via `browser.downloads.download()` |
 | `tabs` | Listening to `tabs.onCreated` / `tabs.onRemoved` for multi-tab session tracking |
 | `webNavigation` | Listening to `onHistoryStateUpdated` / `onReferenceFragmentUpdated` to record SPA route changes (History API + hash) invisible to content scripts |

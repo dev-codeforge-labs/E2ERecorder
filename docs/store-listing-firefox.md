@@ -129,7 +129,6 @@ AMO will ask you to justify non-obvious permissions. Suggested answers:
 | `<all_urls>` | The extension must inject a content script into any website the user chooses to record tests for. Since developers test on arbitrary domains (internal staging servers, localhost, third-party SaaS), restricting to a fixed set of URLs would make the tool unusable. The content script is only active during an explicit recording session started by the user. |
 | `tabs` | Required to detect when a user action (e.g. clicking "Sign in with Google") opens a new tab or pop-up window during a recording session, so the session can span multiple tabs and the generated test script includes the correct page-switching code. |
 | `webNavigation` | Required to record single-page-application route changes (History API pushState/replaceState and hash navigation), which do not cause a full page load and are invisible to content scripts running in the isolated world. The listener only records while a recording session is active and only for tabs in that session; no browsing history is read or stored. |
-| `scripting` | Required to programmatically inject the content script for the replay/test feature, which validates selectors and simulates recorded steps against the live page. |
 | `downloads` | Required to save generated test files (.spec.ts, .spec.js, .py) to the user's local filesystem when the user clicks the Download button. |
 
 ---
@@ -185,8 +184,7 @@ Key points for review:
 
 5. REPLAY FEATURE: The ▶ Test button replays recorded steps using
    browser.tabs.sendMessage to the content script, which simulates DOM
-   interactions (click, fill, etc.) on the live page. This is the only
-   "scripting" the extension performs beyond passive capture.
+   interactions (click, fill, etc.) on the live page.
 
 6. webNavigation PERMISSION: Used only to record single-page-app route changes
    (History API pushState/replaceState and hash navigation) as navigate steps.

@@ -156,16 +156,6 @@ current session so the generated test script includes the correct
 context-switching code (e.g. context.waitForEvent('page') in Playwright).
 ```
 
-### `scripting`
-
-```
-Required for the Replay feature: when the user clicks ▶ Test, the extension
-sends EXECUTE_STEP messages to the content script in the active tab to
-simulate each recorded step (click, fill, navigate…) and report pass/fail
-per step. The scripting permission is also used to inject the content script
-into tabs that were already open when the extension was installed.
-```
-
 ### `downloads`
 
 ```
@@ -252,9 +242,6 @@ pushState/replaceState and hash changes) so they are recorded as navigate steps.
 Content scripts cannot see the page calling pushState, so this is the only way
 to capture SPA navigation. Active only during a recording session; no history
 is read or stored.
-
-scripting: Used for the step-replay feature to validate that recorded selectors
-still match elements on the live page.
 
 downloads: Used only when the user explicitly clicks the Download button to
 save a generated test file to their local machine.

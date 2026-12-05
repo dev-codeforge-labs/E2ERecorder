@@ -1,6 +1,6 @@
-# E2E Recorder — Unreleased changes
+# E2E Recorder v2.0.3 — Release Notes
 
-Selector and code-generation fixes. Version number not bumped yet (manifests still say 2.0.2).
+E2EForge bundle export, and selector and code-generation fixes.
 
 ## Why
 
